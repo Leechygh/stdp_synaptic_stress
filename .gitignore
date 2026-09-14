@@ -1,6 +1,8 @@
 datasets/
 results/
 mnist_diehl_cook_results/
+remapping_results/
+estimation_results/
 
 graph.py
 
