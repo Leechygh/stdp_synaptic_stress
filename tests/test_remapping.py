@@ -18,6 +18,7 @@ order and random Poisson draws. Only their input-pixel mapping differs.
 
 from __future__ import annotations
 
+
 import argparse
 import copy
 import csv
@@ -35,6 +36,7 @@ from matplotlib.colors import Normalize
 from torch.utils.data import DataLoader, Dataset, Subset
 from torchvision import datasets
 from tqdm import tqdm
+from medmnist import OCTMNIST, TissueMNIST
 
 
 from network.diehl_cook import DiehlAndCook2015SJ, poisson_encode
@@ -78,51 +80,95 @@ class PreparedDataset(Dataset):
 
 
 def dataset_specs() -> list[DatasetSpec]:
-    """Torchvision grayscale datasets that can be downloaded automatically."""
+    """Downloadable grayscale datasets with at least 60,000 training images."""
     return [
         DatasetSpec(
             "mnist",
-            lambda root: datasets.MNIST(root, train=True, download=True),
-            lambda root: datasets.MNIST(root, train=False, download=True),
+            lambda root: datasets.MNIST(
+                root=root,
+                train=True,
+                download=True,
+            ),
+            lambda root: datasets.MNIST(
+                root=root,
+                train=False,
+                download=True,
+            ),
             10,
         ),
         DatasetSpec(
             "fashion_mnist",
-            lambda root: datasets.FashionMNIST(root, train=True, download=True),
-            lambda root: datasets.FashionMNIST(root, train=False, download=True),
+            lambda root: datasets.FashionMNIST(
+                root=root,
+                train=True,
+                download=True,
+            ),
+            lambda root: datasets.FashionMNIST(
+                root=root,
+                train=False,
+                download=True,
+            ),
             10,
         ),
         DatasetSpec(
             "kmnist",
-            lambda root: datasets.KMNIST(root, train=True, download=True),
-            lambda root: datasets.KMNIST(root, train=False, download=True),
-            10,
-        ),
-        DatasetSpec(
-            "qmnist",
-            lambda root: datasets.QMNIST(
-                root, what="train", compat=True, download=True
+            lambda root: datasets.KMNIST(
+                root=root,
+                train=True,
+                download=True,
             ),
-            lambda root: datasets.QMNIST(
-                root, what="test", compat=True, download=True
+            lambda root: datasets.KMNIST(
+                root=root,
+                train=False,
+                download=True,
             ),
             10,
         ),
         DatasetSpec(
-            "emnist_balanced",
+            "emnist_letters",
             lambda root: datasets.EMNIST(
-                root, split="balanced", train=True, download=True
+                root=root,
+                split="letters",
+                train=True,
+                download=True,
+                target_transform=lambda label: label - 1,
             ),
             lambda root: datasets.EMNIST(
-                root, split="balanced", train=False, download=True
+                root=root,
+                split="letters",
+                train=False,
+                download=True,
+                target_transform=lambda label: label - 1,
             ),
-            47,
+            26,
         ),
         DatasetSpec(
-            "usps",
-            lambda root: datasets.USPS(root, train=True, download=True),
-            lambda root: datasets.USPS(root, train=False, download=True),
-            10,
+            "tissue_mnist",
+            lambda root: TissueMNIST(
+                root=str(root / "MedMNIST"),
+                split="train",
+                download=True,
+            ),
+            lambda root: TissueMNIST(
+                root=str(root / "MedMNIST"),
+                split="test",
+                download=True,
+            ),
+            8,
+        ),
+        DatasetSpec(
+            "oct_mnist",
+            lambda root: OCTMNIST(
+                root=str(root / "MedMNIST"),
+                split="train",
+                download=True,
+            ),
+            lambda root: OCTMNIST(
+                root=str(root / "MedMNIST"),
+                split="test",
+                download=True,
+            ),
+            4,
         ),
     ]
 

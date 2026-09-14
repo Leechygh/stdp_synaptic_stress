@@ -5,3 +5,4 @@ spikingjelly
 tensorboard
 tqdm
 itertools
+medmnist
