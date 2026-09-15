@@ -1,19 +1,17 @@
 """Compare input-remapping strategies for Diehl-Cook synaptic stress.
 
-Each repetition performs two independent learning tasks:
+Each trial models one complete physical-array lifetime:
 
-1. Train one root network on a randomly selected dataset and record the
-   physical stress accumulated by its input synapses.
-2. Reset the logical weights, select a different dataset, and train three
-   identical fresh networks using no remapping, random remapping, or
-   stress-aware remapping.
+1. Train one root network once and record its physical synaptic stress.
+2. Fork that common stress state into no-remap, random-remap, and
+   stress-aware trajectories.
+3. Perform multiple successive reset/remap/retrain cycles. Logical weights are
+   reset before every cycle, but each strategy retains its own cumulative
+   physical-stress counters.
 
-Although weights are reset between tasks, physical stress is cumulative:
-
-    cumulative_stress = root_stress + branch_incremental_stress
-
-The three branches start from exactly the same state and use the same sample
-order and random Poisson draws. Only their input-pixel mapping differs.
+Within a cycle, all strategies start from exactly the same logical state and
+use the same examples, sample order, and Poisson draws. Only input remapping
+differs. Multiple trials create independent roots for statistical replication.
 """
 
 from __future__ import annotations
@@ -492,14 +490,12 @@ def save_histogram_triplet(
     plt.close(figure)
 
 
-def save_per_repetition_outputs(
+def save_cycle_outputs(
     directory: Path,
-    root_counts: np.ndarray,
     incremental: dict[str, np.ndarray],
     cumulative: dict[str, np.ndarray],
 ) -> None:
     directory.mkdir(parents=True, exist_ok=True)
-    np.save(directory / "root_stress_counts.npy", root_counts)
     for branch in BRANCHES:
         np.save(directory / f"{branch}_incremental_counts.npy", incremental[branch])
         np.save(directory / f"{branch}_cumulative_counts.npy", cumulative[branch])
@@ -509,12 +505,12 @@ def save_per_repetition_outputs(
     save_heatmap_triplet(
         incremental_maps,
         directory / "incremental_stress_heatmaps.png",
-        "Incremental stress from the second dataset",
+        "Incremental stress from this retraining cycle",
     )
     save_heatmap_triplet(
         cumulative_maps,
         directory / "cumulative_stress_heatmaps.png",
-        "Cumulative physical stress after both datasets",
+        "Cumulative physical stress through this cycle",
     )
     save_histogram_triplet(
         incremental,
@@ -528,11 +524,58 @@ def save_per_repetition_outputs(
     )
 
 
+def build_dataset_schedule(
+    names: list[str], cycles: int, rng: random.Random
+) -> tuple[str, list[str]]:
+    """Choose one root and balanced successive targets without replacement.
+
+    Every non-root dataset is used once before a new shuffled block begins.
+    The root dataset is not reused as a target within the same physical
+    lifetime.
+    """
+    root_name = rng.choice(names)
+    candidates = [name for name in names if name != root_name]
+    targets: list[str] = []
+    while len(targets) < cycles:
+        block = candidates.copy()
+        rng.shuffle(block)
+        if targets and len(block) > 1 and block[0] == targets[-1]:
+            block[0], block[1] = block[1], block[0]
+        targets.extend(block)
+    return root_name, targets[:cycles]
+
+
+def write_csv_rows(path: Path, rows: list[dict]) -> None:
+    """Rewrite a small results table so completed work survives interruption."""
+    if not rows:
+        return
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, default=Path("datasets"))
     parser.add_argument("--output-dir", type=Path, default=Path("remapping_results"))
-    parser.add_argument("--repetitions", type=int, default=5)
+    parser.add_argument(
+        "--cycles",
+        "--repetitions",
+        dest="cycles",
+        type=int,
+        default=5,
+        help=(
+            "Successive reset/remap/retrain cycles after the single root. "
+            "--repetitions is retained as a deprecated alias."
+        ),
+    )
+    parser.add_argument(
+        "--trials",
+        type=int,
+        default=1,
+        help="Independent complete lifetimes; each trial trains a new root",
+    )
     parser.add_argument("--train-limit", type=int, default=10_000)
     parser.add_argument("--assign-limit", type=int, default=10_000)
     parser.add_argument("--test-limit", type=int, default=2_000)
@@ -551,7 +594,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--quick-test",
         action="store_true",
-        help="Use 2 repetitions, 500 examples per training, and 500 activity samples",
+        help="Use 1 trial, 2 cycles, and 500 examples per training/evaluation",
     )
     return parser.parse_args()
 
@@ -559,31 +602,26 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     if args.quick_test:
-        args.repetitions = 2
+        args.trials = 1
+        args.cycles = 2
         args.train_limit = 500
         args.assign_limit = 500
         args.test_limit = 500
         args.activity_samples = 500
 
-    if args.repetitions <= 0:
-        raise ValueError("--repetitions must be positive")
+    if args.cycles <= 0:
+        raise ValueError("--cycles must be positive")
+    if args.trials <= 0:
+        raise ValueError("--trials must be positive")
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     seed_everything(args.seed)
     device = choose_device(args.device)
     pool = load_dataset_pool(args.data_dir)
     names = list(pool)
-    experiment_rng = random.Random(args.seed)
-
-    accumulated_incremental = {
-        branch: np.zeros((args.n_neurons, 784), dtype=np.int64)
-        for branch in BRANCHES
-    }
-    accumulated_cumulative = {
-        branch: np.zeros((args.n_neurons, 784), dtype=np.int64)
-        for branch in BRANCHES
-    }
     log_rows: list[dict] = []
+    accuracy_rows: list[dict] = []
+    final_summary: dict[str, dict] = {}
 
     configuration = vars(args).copy()
     configuration["data_dir"] = str(args.data_dir)
@@ -594,48 +632,43 @@ def main() -> None:
         json.dump(configuration, handle, indent=2)
 
     print(f"Device: {device}")
-    print(f"Repetitions: {args.repetitions}; examples/training: {args.train_limit}")
+    print(
+        f"Trials: {args.trials}; successive cycles/trial: {args.cycles}; "
+        f"examples/training: {args.train_limit}"
+    )
 
-    for repetition in range(1, args.repetitions + 1):
-        root_name, target_name = experiment_rng.sample(names, 2)
-        repetition_seed = args.seed + repetition * 10_000
-        subset_seed = repetition_seed + 1
-        loader_seed = repetition_seed + 2
-        model_seed = repetition_seed + 3
-        mapping_seed = repetition_seed + 4
-
-        repetition_dir = args.output_dir / f"repetition_{repetition:03d}_{root_name}_to_{target_name}"
-        repetition_dir.mkdir(parents=True, exist_ok=True)
-        print(f"\n=== Repetition {repetition}: {root_name} -> {target_name} ===")
-
-        # Stage one: one and only one trained root produces prior physical wear.
-        root_pair = pool[root_name]
-        target_pair = pool[target_name]
-        effective_train_limit = min(
-            args.train_limit,
-            len(root_pair.train),
-            len(target_pair.train),
+    for trial in range(1, args.trials + 1):
+        trial_seed = args.seed + trial * 1_000_000
+        trial_rng = random.Random(trial_seed)
+        root_name, target_names = build_dataset_schedule(
+            names, args.cycles, trial_rng
         )
+        trial_dir = args.output_dir / f"trial_{trial:03d}_{root_name}_root"
+        trial_dir.mkdir(parents=True, exist_ok=True)
+        print(f"\n=== Trial {trial}: root={root_name} ===")
+        print("Target sequence:", " -> ".join(target_names))
+
+        # The root is trained exactly once in this complete lifetime.
+        root_pair = pool[root_name]
+        effective_root_limit = min(args.train_limit, len(root_pair.train))
         print(
-            f"Balanced training length: {effective_train_limit} "
-            f"(root available={len(root_pair.train)}, "
-            f"target available={len(target_pair.train)})"
+            f"Root training length: {effective_root_limit} "
+            f"(available={len(root_pair.train)})"
         )
         root_subset = select_fixed_subset(
-            root_pair.train, effective_train_limit, subset_seed
+            root_pair.train, effective_root_limit, trial_seed + 1
         )
-        seed_everything(model_seed)
+        seed_everything(trial_seed + 2)
         root_network = make_network(args, device)
-        seed_everything(loader_seed)
+        seed_everything(trial_seed + 3)
         root_metrics = train_one_epoch(
             root_network,
-            make_loader(root_subset, loader_seed, args.num_workers),
+            make_loader(root_subset, trial_seed + 3, args.num_workers),
             args,
             device,
-            f"Rep {repetition} root ({root_name})",
+            f"Trial {trial} root ({root_name})",
         )
         root_counts = root_network.significant_update_counts.detach().cpu().numpy().astype(np.int64)
-        stress_for_mapping = normalized_input_stress(root_counts)
         root_accuracy = evaluate_network(
             root_network,
             root_pair.train,
@@ -643,168 +676,218 @@ def main() -> None:
             root_pair.n_classes,
             args,
             device,
-            repetition_seed + 100,
-            f"Rep {repetition} root ({root_name})",
+            trial_seed + 100,
+            f"Trial {trial} root ({root_name})",
         )
         print(f"Root test accuracy: {root_accuracy:.4f}")
 
-        # Stage two data are fixed before wrapping, so all branches see the same
-        # underlying examples. A fresh untrained state is cloned three times.
-        target_subset = select_fixed_subset(
-            target_pair.train, effective_train_limit, subset_seed + 1
-        )
-        activity_samples = min(args.activity_samples, len(target_subset))
+        np.save(trial_dir / "root_stress_counts.npy", root_counts)
+        accuracy_rows.append({
+            "trial": trial,
+            "stage": "root",
+            "cycle": 0,
+            "dataset": root_name,
+            "method": "root",
+            "test_accuracy": root_accuracy,
+        })
+        write_csv_rows(args.output_dir / "test_accuracies.csv", accuracy_rows)
+        del root_network
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
-        seed_everything(model_seed + 1)
-        fresh_root = make_network(args, device)
-        fresh_state = copy.deepcopy(fresh_root.state_dict())
-        del fresh_root
+        # The three methods begin with identical physical wear from the root.
+        cumulative = {branch: root_counts.copy() for branch in BRANCHES}
+        total_incremental = {
+            branch: np.zeros_like(root_counts) for branch in BRANCHES
+        }
 
-        branch_datasets = {
-            "no_remap": target_subset,
-            "random": remap_inputs(
+        for cycle, target_name in enumerate(target_names, start=1):
+            cycle_seed = trial_seed + cycle * 10_000
+            subset_seed = cycle_seed + 1
+            loader_seed = cycle_seed + 2
+            model_seed = cycle_seed + 3
+            mapping_seed = cycle_seed + 4
+            target_pair = pool[target_name]
+            effective_train_limit = min(args.train_limit, len(target_pair.train))
+            target_subset = select_fixed_subset(
+                target_pair.train, effective_train_limit, subset_seed
+            )
+            activity_samples = min(args.activity_samples, len(target_subset))
+            cycle_dir = trial_dir / f"cycle_{cycle:03d}_{target_name}"
+            print(
+                f"\n--- Trial {trial}, cycle {cycle}/{args.cycles}: "
+                f"reset/remap/retrain on {target_name} "
+                f"({effective_train_limit} examples) ---"
+            )
+
+            # One common logical reset state for all three strategies.
+            seed_everything(model_seed)
+            fresh_network = make_network(args, device)
+            fresh_state = copy.deepcopy(fresh_network.state_dict())
+            del fresh_network
+
+            branch_datasets: dict[str, Dataset] = {"no_remap": target_subset}
+            branch_datasets["random"] = remap_inputs(
                 target_subset, mode="random", seed=mapping_seed
-            ),
-            "spread_stress": remap_inputs(
+            )
+            branch_datasets["spread_stress"] = remap_inputs(
                 target_subset,
                 mode="spread_stress",
-                stress_values=stress_for_mapping,
+                stress_values=normalized_input_stress(
+                    cumulative["spread_stress"]
+                ),
                 n_samples=activity_samples,
                 seed=mapping_seed,
-            ),
-        }
-        branch_assignment_datasets = {"no_remap": target_pair.train}
-        branch_test_datasets = {"no_remap": target_pair.test}
-        for branch in ("random", "spread_stress"):
-            wrapped = branch_datasets[branch]
-            branch_assignment_datasets[branch] = RemappedDataset(
-                target_pair.train,
-                mapping=wrapped.mapping,
-                mode=branch,
-            )
-            branch_test_datasets[branch] = RemappedDataset(
-                target_pair.test,
-                mapping=wrapped.mapping,
-                mode=branch,
             )
 
-        incremental: dict[str, np.ndarray] = {}
-        cumulative: dict[str, np.ndarray] = {}
-
-        for branch in BRANCHES:
-            # Reload exactly the same weights, thresholds, and zero counters.
-            seed_everything(model_seed + 1)
-            network = make_network(args, device)
-            network.load_state_dict(copy.deepcopy(fresh_state))
-
-            # Resetting before each branch makes DataLoader shuffling and
-            # poisson_encode consume the same random sequence.
-            seed_everything(loader_seed)
-            metrics = train_one_epoch(
-                network,
-                make_loader(branch_datasets[branch], loader_seed, args.num_workers),
-                args,
-                device,
-                f"Rep {repetition} {branch} ({target_name})",
-            )
-
-            branch_counts = network.significant_update_counts.detach().cpu().numpy().astype(np.int64)
-            branch_accuracy = evaluate_network(
-                network,
-                branch_assignment_datasets[branch],
-                branch_test_datasets[branch],
-                target_pair.n_classes,
-                args,
-                device,
-                repetition_seed + 200,
-                f"Rep {repetition} {branch} ({target_name})",
-            )
-            print(f"{branch} test accuracy: {branch_accuracy:.4f}")
-            incremental[branch] = branch_counts
-            cumulative[branch] = root_counts + branch_counts
-            accumulated_incremental[branch] += branch_counts
-            accumulated_cumulative[branch] += cumulative[branch]
-
-            row = {
-                "repetition": repetition,
-                "root_dataset": root_name,
-                "target_dataset": target_name,
-                "branch": branch,
-                "root_examples": root_metrics["examples"],
-                "branch_examples": metrics["examples"],
-                "root_mean_spikes": root_metrics["mean_excitatory_spikes"],
-                "branch_mean_spikes": metrics["mean_excitatory_spikes"],
-                "root_accuracy": root_accuracy,
-                "branch_accuracy": branch_accuracy,
+            assignment_datasets: dict[str, Dataset] = {
+                "no_remap": target_pair.train
             }
-            row.update({f"incremental_{k}": v for k, v in stress_statistics(branch_counts).items()})
-            row.update({f"cumulative_{k}": v for k, v in stress_statistics(cumulative[branch]).items()})
-            log_rows.append(row)
-            del network
-            if device.type == "cuda":
-                torch.cuda.empty_cache()
+            test_datasets: dict[str, Dataset] = {
+                "no_remap": target_pair.test
+            }
+            for branch in ("random", "spread_stress"):
+                wrapped = branch_datasets[branch]
+                assignment_datasets[branch] = RemappedDataset(
+                    target_pair.train,
+                    mapping=wrapped.mapping,
+                    mode=branch,
+                )
+                test_datasets[branch] = RemappedDataset(
+                    target_pair.test,
+                    mapping=wrapped.mapping,
+                    mode=branch,
+                )
 
-        save_per_repetition_outputs(
-            repetition_dir, root_counts, incremental, cumulative
+            incremental: dict[str, np.ndarray] = {}
+            for branch in BRANCHES:
+                seed_everything(model_seed)
+                network = make_network(args, device)
+                network.load_state_dict(copy.deepcopy(fresh_state))
+
+                # Identical sample order and Poisson draws for all methods.
+                seed_everything(loader_seed)
+                metrics = train_one_epoch(
+                    network,
+                    make_loader(
+                        branch_datasets[branch], loader_seed, args.num_workers
+                    ),
+                    args,
+                    device,
+                    f"Trial {trial} cycle {cycle} {branch} ({target_name})",
+                )
+                branch_counts = (
+                    network.significant_update_counts.detach()
+                    .cpu()
+                    .numpy()
+                    .astype(np.int64)
+                )
+                branch_accuracy = evaluate_network(
+                    network,
+                    assignment_datasets[branch],
+                    test_datasets[branch],
+                    target_pair.n_classes,
+                    args,
+                    device,
+                    cycle_seed + 200,
+                    f"Trial {trial} cycle {cycle} {branch} ({target_name})",
+                )
+                print(f"{branch} test accuracy: {branch_accuracy:.4f}")
+
+                incremental[branch] = branch_counts
+                total_incremental[branch] += branch_counts
+                cumulative[branch] += branch_counts
+
+                row = {
+                    "trial": trial,
+                    "cycle": cycle,
+                    "root_dataset": root_name,
+                    "target_dataset": target_name,
+                    "method": branch,
+                    "root_examples": root_metrics["examples"],
+                    "training_examples": metrics["examples"],
+                    "root_mean_spikes": root_metrics["mean_excitatory_spikes"],
+                    "training_mean_spikes": metrics["mean_excitatory_spikes"],
+                    "root_accuracy": root_accuracy,
+                    "test_accuracy": branch_accuracy,
+                }
+                row.update({
+                    f"incremental_{key}": value
+                    for key, value in stress_statistics(branch_counts).items()
+                })
+                row.update({
+                    f"cumulative_{key}": value
+                    for key, value in stress_statistics(cumulative[branch]).items()
+                })
+                log_rows.append(row)
+                accuracy_rows.append({
+                    "trial": trial,
+                    "stage": "retraining",
+                    "cycle": cycle,
+                    "dataset": target_name,
+                    "method": branch,
+                    "test_accuracy": branch_accuracy,
+                })
+                write_csv_rows(args.output_dir / "stress_metrics.csv", log_rows)
+                write_csv_rows(
+                    args.output_dir / "test_accuracies.csv", accuracy_rows
+                )
+                del network
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
+
+            save_cycle_outputs(cycle_dir, incremental, cumulative)
+
+        # Save the actual final physical state of each strategy trajectory.
+        for branch in BRANCHES:
+            np.save(
+                trial_dir / f"final_{branch}_incremental_counts.npy",
+                total_incremental[branch],
+            )
+            np.save(
+                trial_dir / f"final_{branch}_cumulative_counts.npy",
+                cumulative[branch],
+            )
+
+        save_heatmap_triplet(
+            {name: value.mean(axis=0) for name, value in cumulative.items()},
+            trial_dir / "final_cumulative_stress_heatmaps.png",
+            f"Final cumulative physical stress: trial {trial}",
         )
-
-    # Final accumulated arrays preserve per-synapse physical coordinates.
-    for branch in BRANCHES:
-        np.save(
-            args.output_dir / f"accumulated_{branch}_incremental_counts.npy",
-            accumulated_incremental[branch],
+        save_histogram_triplet(
+            cumulative,
+            trial_dir / "final_cumulative_stress_histograms.png",
+            f"Final cumulative stress distributions: trial {trial}",
         )
-        np.save(
-            args.output_dir / f"accumulated_{branch}_cumulative_counts.npy",
-            accumulated_cumulative[branch],
-        )
-
-    save_heatmap_triplet(
-        {name: value.mean(axis=0) for name, value in accumulated_incremental.items()},
-        args.output_dir / "final_incremental_stress_heatmaps.png",
-        "Accumulated incremental stress across repetitions",
-    )
-    save_heatmap_triplet(
-        {name: value.mean(axis=0) for name, value in accumulated_cumulative.items()},
-        args.output_dir / "final_cumulative_stress_heatmaps.png",
-        "Accumulated cumulative physical stress across repetitions",
-    )
-    save_histogram_triplet(
-        accumulated_incremental,
-        args.output_dir / "final_incremental_stress_histograms.png",
-        "Accumulated incremental stress distributions",
-    )
-    save_histogram_triplet(
-        accumulated_cumulative,
-        args.output_dir / "final_cumulative_stress_histograms.png",
-        "Accumulated cumulative physical stress distributions",
-    )
-
-    fieldnames = list(log_rows[0])
-    with (args.output_dir / "stress_metrics.csv").open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(log_rows)
-
-    summary = {
-        branch: {
-            "incremental": stress_statistics(accumulated_incremental[branch]),
-            "cumulative": stress_statistics(accumulated_cumulative[branch]),
+        final_summary[f"trial_{trial:03d}"] = {
+            "root_dataset": root_name,
+            "target_sequence": target_names,
+            "root": stress_statistics(root_counts),
+            "methods": {
+                branch: {
+                    "incremental": stress_statistics(total_incremental[branch]),
+                    "cumulative": stress_statistics(cumulative[branch]),
+                }
+                for branch in BRANCHES
+            },
         }
-        for branch in BRANCHES
-    }
+
+    write_csv_rows(args.output_dir / "stress_metrics.csv", log_rows)
+    write_csv_rows(args.output_dir / "test_accuracies.csv", accuracy_rows)
+
     with (args.output_dir / "summary.json").open("w", encoding="utf-8") as handle:
-        json.dump(summary, handle, indent=2)
+        json.dump(final_summary, handle, indent=2)
 
     # Dedicated, easy-to-plot table requested for comparing the three methods.
-    # Each value is calculated over all physical input synapses after summing
-    # their counters across repetitions.
+    # Each value is calculated over all physical input synapses at the end of
+    # each complete lifetime trial.
     summary_rows = []
-    for branch in BRANCHES:
-        for stress_type in ("incremental", "cumulative"):
-            statistics = summary[branch][stress_type]
-            summary_rows.append(
-                {
+    for trial_name, trial_summary in final_summary.items():
+        for branch in BRANCHES:
+            for stress_type in ("incremental", "cumulative"):
+                statistics = trial_summary["methods"][branch][stress_type]
+                summary_rows.append({
+                    "trial": trial_name,
                     "method": branch,
                     "stress_type": stress_type,
                     "average_significant_updates_per_synapse": statistics[
@@ -813,8 +896,7 @@ def main() -> None:
                     "max_significant_updates_per_synapse": statistics[
                         "max_updates"
                     ],
-                }
-            )
+                })
 
     summary_csv_path = args.output_dir / "significant_update_summary.csv"
     with summary_csv_path.open("w", newline="", encoding="utf-8") as handle:
@@ -822,8 +904,8 @@ def main() -> None:
         writer.writeheader()
         writer.writerows(summary_rows)
 
-    print("\nFinal cumulative stress summary:")
-    print(json.dumps({name: values["cumulative"] for name, values in summary.items()}, indent=2))
+    print("\nFinal lifetime stress summary:")
+    print(json.dumps(final_summary, indent=2))
     print(f"Results saved in: {args.output_dir.resolve()}")
 
 
