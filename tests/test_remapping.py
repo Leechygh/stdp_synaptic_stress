@@ -592,6 +592,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     parser.add_argument(
+    "--epochs",
+    type=int,
+    default=1,
+    help="Number of training epochs for the root and each retraining cycle",
+)
+    parser.add_argument(
         "--quick-test",
         action="store_true",
         help="Use 1 trial, 2 cycles, and 500 examples per training/evaluation",
