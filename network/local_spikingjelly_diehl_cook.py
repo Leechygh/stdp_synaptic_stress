@@ -3,7 +3,7 @@
 The input image is split into overlapping spatial receptive fields.  Every
 location owns ``n_filters`` independent excitatory neurons; neurons viewing the
 same location compete through local winner-take-all inhibition.  Only existing
-input-to-excitatory synapses are plastic and counted in the stress metrics.
+input-to-excitatory synapses are plastic.
 """
 
 from __future__ import annotations
@@ -161,6 +161,7 @@ class LocalDiehlAndCookSJ(nn.Module):
         w_max: float = 1.0,
         norm: Optional[float] = None,
         theta_plus: float = 0.05,
+        tau: float = 100.0,
         tau_theta: float = 1e7,
         exc_threshold: float = -52.0,
         inh_threshold: float = -40.0,
@@ -179,14 +180,20 @@ class LocalDiehlAndCookSJ(nn.Module):
         self.n_locations = int(patch_coordinates.shape[0])
         self.n_neurons = self.n_locations * self.n_filters
         self.dt = float(dt)
+        self.tau = float(tau)
+        self.tau_theta = float(tau_theta)
+        if self.tau <= 0.0:
+            raise ValueError("tau must be positive")
+        if self.tau_theta <= 0.0:
+            raise ValueError("tau_theta must be positive")
         self.nu_pre, self.nu_post = map(float, nu)
         self.w_min, self.w_max = float(w_min), float(w_max)
         # The Diehl--Cook default 0.1 per connected input gives 78.4 for 784.
         self.norm = float(norm if norm is not None else 0.1 * kernel_size * kernel_size)
         self.tau_trace = float(tau_trace)
         self.significant_update_threshold = float(significant_update_threshold)
-        if not 0.0 <= self.significant_update_threshold <= 1.0:
-            raise ValueError("significant_update_threshold must be between 0 and 1")
+        if not 0.0 < self.significant_update_threshold <= self.w_max - self.w_min:
+            raise ValueError("significant_update_threshold must be positive and at most the weight range")
         self.register_buffer("connection_mask", mask)
         self.register_buffer("patch_ids", patch_ids)
         self.register_buffer("patch_coordinates", patch_coordinates)
@@ -204,9 +211,9 @@ class LocalDiehlAndCookSJ(nn.Module):
         self.local_inh_strength = float(local_inh)
 
         self.exc_neurons = GroupedCurrentLIFNode(
-            self.n_neurons, dt=dt, tau=100.0, v_rest=-65.0, v_reset=-60.0,
+            self.n_neurons, dt=dt, tau=self.tau, v_rest=-65.0, v_reset=-60.0,
             v_threshold=exc_threshold, refractory_ms=5.0, adaptive=True,
-            theta_plus=theta_plus, tau_theta=tau_theta, group_size=n_filters,
+            theta_plus=theta_plus, tau_theta=self.tau_theta, group_size=n_filters,
         )
         self.inh_neurons = GroupedCurrentLIFNode(
             self.n_neurons, dt=dt, tau=10.0, v_rest=-60.0, v_reset=-45.0,
@@ -216,9 +223,11 @@ class LocalDiehlAndCookSJ(nn.Module):
         self.register_buffer("post_trace", torch.empty(0), persistent=False)
         self.register_buffer("prev_exc", torch.empty(0), persistent=False)
         self.register_buffer("prev_inh", torch.empty(0), persistent=False)
+        # Counts are stored in the same [postsynaptic neuron, input pixel]
+        # layout as input_exc.weight. Only physical connections are counted.
         self.register_buffer(
             "significant_update_counts",
-            torch.zeros(self.n_neurons, self.n_input, dtype=torch.long),
+            torch.zeros(self.n_neurons, self.n_input, dtype=torch.int64),
         )
         self.normalize_weights()
 
@@ -256,12 +265,12 @@ class LocalDiehlAndCookSJ(nn.Module):
         self.input_exc.weight.add_(dw * mask)
         self.input_exc.weight.clamp_(self.w_min, self.w_max).mul_(mask)
         self.normalize_weights()
-        weight_range = self.w_max - self.w_min
-        if weight_range <= 0:
-            raise RuntimeError("w_max must exceed w_min")
-        relative_change = (self.input_exc.weight - before).abs() / weight_range
-        significant = relative_change.gt(self.significant_update_threshold)
-        self.significant_update_counts.add_(significant & self.connection_mask)
+        # Measure the actual effective update, including normalization and
+        # clipping, against an absolute weight-change threshold.
+        self.significant_update_counts.add_(
+            ((self.input_exc.weight - before).abs() >= self.significant_update_threshold)
+            & self.connection_mask
+        )
 
     def single_step(self, x_spike: Tensor, *, learn: bool = False) -> Tuple[Tensor, Tensor]:
         x_spike = x_spike.to(dtype=self.input_exc.weight.dtype)
