@@ -11,9 +11,9 @@ TARGET_SIZE = (28, 28)
 N_INPUTS = 28 * 28
 
 
-def prepare_image(image) -> torch.Tensor:
+def prepare_image(image, input_size: int = 28) -> torch.Tensor:
     """
-    Convert an image to a normalized grayscale tensor of shape [1, 28, 28].
+    Convert an image to a normalized grayscale tensor of shape [1, S, S].
 
     Supports PIL images, NumPy arrays, and PyTorch tensors.
     """
@@ -68,10 +68,17 @@ def prepare_image(image) -> torch.Tensor:
     else:
         raise ValueError(f"Unsupported channel count: {channels}")
 
-    if grayscale.shape[-2:] != TARGET_SIZE:
+    if input_size <= 0:
+        raise ValueError("input_size must be positive")
+    height, width = grayscale.shape[-2:]
+    if height >= input_size and width >= input_size:
+        top = (height - input_size) // 2
+        left = (width - input_size) // 2
+        grayscale = grayscale[:, top:top + input_size, left:left + input_size]
+    else:
         grayscale = F.interpolate(
             grayscale.unsqueeze(0),
-            size=TARGET_SIZE,
+            size=(input_size, input_size),
             mode="bilinear",
             align_corners=False,
         ).squeeze(0)
@@ -96,9 +103,10 @@ def estimate_pixel_activity(
     dataset: Dataset,
     n_samples: int,
     seed: int = 42,
+    input_size: int = 28,
 ) -> np.ndarray:
     """
-    Estimate average normalized activity for all 784 input pixels.
+    Estimate average normalized activity for all input pixels.
 
     Random samples are selected from the original, unremapped dataset.
 
@@ -124,7 +132,7 @@ def estimate_pixel_activity(
     )[:n_samples]
 
     activity_sum = torch.zeros(
-        N_INPUTS,
+        input_size * input_size,
         dtype=torch.float64,
     )
 
@@ -132,7 +140,7 @@ def estimate_pixel_activity(
         sample = dataset[int(index)]
         image = sample[0] if isinstance(sample, (tuple, list)) else sample
 
-        image = prepare_image(image)
+        image = prepare_image(image, input_size=input_size)
         activity_sum += image.reshape(-1).double()
 
     average_activity = activity_sum / n_samples
@@ -140,9 +148,9 @@ def estimate_pixel_activity(
     return normalize_values(average_activity.numpy())
 
 
-def load_stress_values(stress_values) -> np.ndarray:
+def load_stress_values(stress_values, input_size: int = 28) -> np.ndarray:
     """
-    Load and validate a normalized 784-value stress array.
+    Load and validate a normalized per-input-pixel stress array.
 
     stress_values may be an array, tensor, list, or path to a .npy file.
     """
@@ -157,9 +165,10 @@ def load_stress_values(stress_values) -> np.ndarray:
         dtype=np.float64,
     ).reshape(-1)
 
-    if stress_values.shape != (N_INPUTS,):
+    n_inputs = input_size * input_size
+    if stress_values.shape != (n_inputs,):
         raise ValueError(
-            f"Expected 784 stress values, got {stress_values.shape}."
+            f"Expected {n_inputs} stress values, got {stress_values.shape}."
         )
 
     if not np.all(np.isfinite(stress_values)):
@@ -177,14 +186,14 @@ def load_stress_values(stress_values) -> np.ndarray:
     return stress_values
 
 
-def create_random_mapping(seed: int = 42) -> np.ndarray:
+def create_random_mapping(seed: int = 42, input_size: int = 28) -> np.ndarray:
     """
-    Create a reproducible random permutation of the 784 input pixels.
+    Create a reproducible random permutation of the input pixels.
     """
     generator = torch.Generator().manual_seed(seed)
 
     return torch.randperm(
-        N_INPUTS,
+        input_size * input_size,
         generator=generator,
     ).numpy()
 
@@ -192,6 +201,7 @@ def create_random_mapping(seed: int = 42) -> np.ndarray:
 def create_spread_stress_mapping(
     pixel_activity: np.ndarray,
     stress_values: np.ndarray,
+    input_size: int = 28,
 ) -> np.ndarray:
     """
     Map highly active pixels to low-stress destination positions.
@@ -210,14 +220,15 @@ def create_spread_stress_mapping(
         dtype=np.float64,
     ).reshape(-1)
 
-    if pixel_activity.shape != (N_INPUTS,):
+    n_inputs = input_size * input_size
+    if pixel_activity.shape != (n_inputs,):
         raise ValueError(
-            f"Expected 784 activity values, got {pixel_activity.shape}."
+            f"Expected {n_inputs} activity values, got {pixel_activity.shape}."
         )
 
-    if stress_values.shape != (N_INPUTS,):
+    if stress_values.shape != (n_inputs,):
         raise ValueError(
-            f"Expected 784 stress values, got {stress_values.shape}."
+            f"Expected {n_inputs} stress values, got {stress_values.shape}."
         )
 
     # Destinations: lowest stress to highest stress.
@@ -232,7 +243,7 @@ def create_spread_stress_mapping(
         kind="stable",
     )
 
-    mapping = np.empty(N_INPUTS, dtype=np.int64)
+    mapping = np.empty(n_inputs, dtype=np.int64)
 
     # Most active source -> least stressed destination.
     # Least active source -> most stressed destination.
@@ -253,26 +264,29 @@ class RemappedDataset(Dataset):
         mode: str,
         pixel_activity=None,
         stress_values=None,
+        input_size: int = 28,
     ):
         self.dataset = dataset
         self.mapping = torch.as_tensor(mapping, dtype=torch.long)
         self.mode = mode
         self.pixel_activity = pixel_activity
         self.stress_values = stress_values
+        self.input_size = int(input_size)
 
-        if self.mapping.shape != (N_INPUTS,):
+        n_inputs = self.input_size * self.input_size
+        if self.mapping.shape != (n_inputs,):
             raise ValueError(
-                f"Expected mapping shape (784,), got {self.mapping.shape}."
+                f"Expected mapping shape ({n_inputs},), got {self.mapping.shape}."
             )
 
-        expected_indices = torch.arange(N_INPUTS)
+        expected_indices = torch.arange(n_inputs)
 
         if not torch.equal(
             torch.sort(self.mapping).values,
             expected_indices,
         ):
             raise ValueError(
-                "The mapping must be a permutation of indices 0 to 783."
+                f"The mapping must be a permutation of indices 0 to {n_inputs-1}."
             )
 
     def __len__(self):
@@ -296,12 +310,12 @@ class RemappedDataset(Dataset):
             remaining_values = None
             container_type = None
 
-        image = prepare_image(image)
+        image = prepare_image(image, input_size=self.input_size)
 
         # output[destination] = input[mapping[destination]]
         remapped_image = (
             image.reshape(-1)[self.mapping]
-            .reshape(1, 28, 28)
+            .reshape(1, self.input_size, self.input_size)
         )
 
         if container_type is tuple:
@@ -319,6 +333,7 @@ def remap_inputs(
     stress_values=None,
     n_samples: int = 100,
     seed: int = 42,
+    input_size: int = 28,
 ) -> RemappedDataset:
     """
     Return a dataset that applies one fixed pixel remapping to every image.
@@ -332,7 +347,7 @@ def remap_inputs(
         "random" or "spread_stress".
 
     stress_values:
-        Required for "spread_stress". May be a 784-value NumPy array,
+        Required for "spread_stress". One value per input pixel; accepts an array,
         tensor, list, or path to a .npy file.
 
     n_samples:
@@ -346,15 +361,16 @@ def remap_inputs(
     -------
     RemappedDataset
         Dataset producing normalized grayscale images of shape
-        [1, 28, 28].
+        [1, input_size, input_size].
     """
     if mode == "random":
-        mapping = create_random_mapping(seed=seed)
+        mapping = create_random_mapping(seed=seed, input_size=input_size)
 
         return RemappedDataset(
             dataset=dataset,
             mapping=mapping,
             mode=mode,
+            input_size=input_size,
         )
 
     if mode == "spread_stress":
@@ -363,17 +379,19 @@ def remap_inputs(
                 "stress_values is required when mode='spread_stress'."
             )
 
-        stress_values = load_stress_values(stress_values)
+        stress_values = load_stress_values(stress_values, input_size=input_size)
 
         pixel_activity = estimate_pixel_activity(
             dataset=dataset,
             n_samples=n_samples,
             seed=seed,
+            input_size=input_size,
         )
 
         mapping = create_spread_stress_mapping(
             pixel_activity=pixel_activity,
             stress_values=stress_values,
+            input_size=input_size,
         )
 
         return RemappedDataset(
@@ -382,6 +400,7 @@ def remap_inputs(
             mode=mode,
             pixel_activity=pixel_activity,
             stress_values=stress_values,
+            input_size=input_size,
         )
 
     raise ValueError(
