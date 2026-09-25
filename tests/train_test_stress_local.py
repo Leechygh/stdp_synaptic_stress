@@ -1,9 +1,9 @@
-"""Continual local Diehl--Cook training: MNIST -> KMNIST -> EMNIST A--J.
+"""Train one local Diehl--Cook SNN and record significant synaptic updates.
 
-The same model, learned weights, adaptive thresholds, and synaptic update
-counters persist across stages. Each stage builds a new ten-class soft 2-gram
-readout from that dataset's own (possibly remapped) training split. Remapping
-uses one fixed input permutation for training, assignment, and test samples.
+STDP is fully unsupervised. Dataset labels are used only after STDP training to
+associate ordered pairs of output spikes (2-grams) with classes, as in Saunders
+et al., "Locally Connected Spiking Neural Networks for Unsupervised Feature
+Learning" (Neural Networks, 2019).
 """
 
 from __future__ import annotations
@@ -11,220 +11,497 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import random
+from collections import defaultdict
+from contextlib import contextmanager
 from pathlib import Path
+from typing import DefaultDict, Dict, Iterator, List, Sequence, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
+from matplotlib.colors import Normalize
+from torch import Tensor
+from torch.utils.data import DataLoader, Subset
+from torchvision import datasets, transforms
+from tqdm import tqdm
 
-from network.local_spikingjelly_diehl_cook import LocalDiehlAndCookSJ
-from remapping.remap import RemappedDataset, normalize_values, remap_inputs
-from tests import train_test_stress_local as core
+from network.local_spikingjelly_diehl_cook import (
+    LocalDiehlAndCookSJ,
+    poisson_encode,
+)
 
-
-DATASETS = ("mnist", "kmnist", "emnist_letters")
-
-
-def parse_args():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--remap-method", choices=("no_remap", "random", "spread_stress"), required=True)
-    p.add_argument("--data-dir", type=Path, default=Path("datasets"))
-    p.add_argument("--output-dir", type=Path, default=None)
-    p.add_argument("--crop-size", type=int, default=20)
-    p.add_argument("--kernel-size", type=int, default=12)
-    p.add_argument("--stride", type=int, default=4)
-    p.add_argument("--n-filters", type=int, default=25)
-    p.add_argument("--time-steps", type=int, default=250)
-    p.add_argument("--max-rate-hz", type=float, default=60.0)
-    p.add_argument("--train-limit", type=int, default=0)
-    p.add_argument("--assign-limit", type=int, default=0)
-    p.add_argument("--test-limit", type=int, default=0)
-    p.add_argument("--epochs", type=int, default=1, help="Epochs per dataset")
-    p.add_argument("--nu-pre", type=float, default=1e-4)
-    p.add_argument("--nu-post", type=float, default=1e-2)
-    p.add_argument("--norm", type=float, default=None)
-    p.add_argument("--theta-plus", type=float, default=0.05)
-    p.add_argument("--tau", type=float, default=100.0)
-    p.add_argument("--tau-theta", type=float, default=1e7)
-    p.add_argument("--theta-scale", type=float, default=0.25,
-                   help="Applied only to assignment/testing; training theta is preserved")
-    p.add_argument("--max-retries", type=int, default=2)
-    p.add_argument("--local-inhibition", type=float, default=17.5)
-    p.add_argument("--significant-update-threshold", type=float, default=0.01)
-    p.add_argument("--stress-save-every", type=int, default=10000)
-    p.add_argument("--activity-samples", type=int, default=1000,
-                   help="Unremapped training images used to estimate input activity")
-    p.add_argument("--max-plotted-neurons", type=int, default=400)
-    p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--num-workers", type=int, default=0)
-    p.add_argument("--device", choices=("auto", "cpu", "cuda"), default="cpu")
-    args = p.parse_args()
-    if args.output_dir is None:
-        args.output_dir = Path("results/local_sequence") / args.remap_method
-    if args.output_dir.exists() and any(args.output_dir.iterdir()):
-        p.error(f"Output directory must be empty: {args.output_dir}")
-    if args.epochs <= 0 or args.activity_samples <= 0:
-        p.error("--epochs and --activity-samples must be positive")
-    if args.stress_save_every < 0 or args.max_retries < 0 or args.theta_scale < 0:
-        p.error("Stress save interval, retries and theta scale must be nonnegative")
-    if args.crop_size <= 0 or args.kernel_size > args.crop_size:
-        p.error("Invalid input size or kernel size")
-    return args
-
-
-def pixel_stress(network: LocalDiehlAndCookSJ) -> np.ndarray:
-    """Mean cumulative significant updates over physical synapses per input."""
-    counts = network.significant_update_counts.detach().cpu().numpy()
-    mask = network.connection_mask.detach().cpu().numpy()
-    fanout = mask.sum(axis=0)
-    return (counts * mask).sum(axis=0) / np.maximum(fanout, 1)
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--dataset", choices=("mnist", "kmnist", "emnist_letters"),
+        required=True,
+    )
+    parser.add_argument("--data-dir", type=Path, default=Path("./datasets"))
+    parser.add_argument("--output-dir", type=Path, default=None,
+                        help="Default: results/local_stress/<dataset>; must be empty")
+    parser.add_argument("--crop-size", type=int, default=20)
+    parser.add_argument("--kernel-size", type=int, default=12)
+    parser.add_argument("--stride", type=int, default=4)
+    parser.add_argument("--n-filters", type=int, default=25,
+                        help="Competing neurons per receptive-field location")
+    parser.add_argument("--time-steps", type=int, default=250)
+    parser.add_argument("--max-rate-hz", type=float, default=60.0)
+    parser.add_argument("--train-limit", type=int, default=0,
+                        help="0 uses the full training set")
+    parser.add_argument("--assign-limit", type=int, default=0,
+                        help="Examples used to build the 2-gram table; 0 uses all")
+    parser.add_argument("--test-limit", type=int, default=0,
+                        help="0 uses the full test set")
+    parser.add_argument("--epochs", type=int, default=1)
+    parser.add_argument("--nu-pre", type=float, default=1e-4)
+    parser.add_argument("--nu-post", type=float, default=1e-2)
+    parser.add_argument("--norm", type=float, default=None,
+                        help="Incoming sum per local neuron; default is 0.1*k^2")
+    parser.add_argument("--theta-plus", type=float, default=0.05)
+    parser.add_argument("--tau", type=float, default=100.0,
+                        help="Excitatory membrane time constant in ms")
+    parser.add_argument("--tau-theta", type=float, default=1e7,
+                        help="Adaptive-threshold decay time constant in ms")
+    parser.add_argument("--theta-scale", type=float, default=0.25,
+                        help="Post-training scale applied to theta for assignment/testing")
+    parser.add_argument("--max-retries", type=int, default=2,
+                        help="Extra Poisson encodings for silent assignment/test samples")
+    parser.add_argument("--local-inhibition", type=float, default=17.5)
+    parser.add_argument("--significant-update-threshold", type=float, default=0.01,
+                        help="Absolute change in effective weight per simulation step")
+    parser.add_argument("--stress-save-every", type=int, default=10000,
+                        help="Save cumulative counts every N training images (0: epoch ends only)")
+    parser.add_argument("--max-plotted-neurons", type=int, default=400)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--num-workers", type=int, default=0)
+    parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="cpu")
+    return parser.parse_args()
 
 
-def save_histogram(directory: Path, incremental: np.ndarray, cumulative: np.ndarray,
-                   physical: np.ndarray) -> None:
-    fig, axes = plt.subplots(1, 2, figsize=(12, 4.5), constrained_layout=True)
-    for ax, values, title in zip(
-        axes, (incremental[physical], cumulative[physical]),
-        ("Updates on this dataset", "Cumulative updates since MNIST"),
-    ):
-        ax.hist(values, bins=50, color="#315a9e", edgecolor="white", linewidth=0.3)
-        ax.set(title=title, xlabel="Significant updates per physical synapse",
-               ylabel="Number of synapses")
-        ax.grid(axis="y", alpha=0.2)
-        ax.set_axisbelow(True)
-    fig.savefig(directory / "significant_update_histogram.png", dpi=220)
-    plt.close(fig)
+def seed_everything(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
 
 
-def save_summary(directory: Path, rows: list[dict]) -> None:
-    with (directory / "summary.json").open("w", encoding="utf-8") as file:
-        json.dump(rows, file, indent=2)
-    with (directory / "summary.csv").open("w", newline="", encoding="utf-8") as file:
-        writer = csv.DictWriter(file, fieldnames=list(rows[0]))
+def choose_device(requested: str) -> torch.device:
+    if requested == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if requested == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA requested but unavailable")
+    return torch.device(requested)
+
+
+def make_datasets(args: argparse.Namespace):
+    transform_steps = []
+    if args.crop_size != 28:
+        transform_steps.append(transforms.CenterCrop(args.crop_size))
+    transform_steps.append(transforms.ToTensor())
+    transform = transforms.Compose(transform_steps)
+    common = dict(root=args.data_dir, download=True, transform=transform)
+    if args.dataset == "mnist":
+        train = datasets.MNIST(train=True, **common)
+        test = datasets.MNIST(train=False, **common)
+        class_names = [str(i) for i in range(10)]
+    elif args.dataset == "kmnist":
+        train = datasets.KMNIST(train=True, **common)
+        test = datasets.KMNIST(train=False, **common)
+        class_names = [str(i) for i in range(10)]
+    else:
+        train = datasets.EMNIST(split="letters", train=True, **common)
+        test = datasets.EMNIST(split="letters", train=False, **common)
+        # TorchVision Letters targets are 1..26. Use A..J for ten classes.
+        train = Subset(train, torch.where(train.targets <= 10)[0].tolist())
+        test = Subset(test, torch.where(test.targets <= 10)[0].tolist())
+        class_names = [chr(ord("A") + i) for i in range(10)]
+    return train, test, class_names
+
+
+def limited(dataset, limit: int):
+    return dataset if limit <= 0 or limit >= len(dataset) else Subset(dataset, range(limit))
+
+
+def loader(dataset, limit: int, shuffle: bool, workers: int) -> DataLoader:
+    return DataLoader(
+        limited(dataset, limit), batch_size=1, shuffle=shuffle,
+        num_workers=workers, pin_memory=torch.cuda.is_available(),
+    )
+
+
+@contextmanager
+def frozen_theta(network: LocalDiehlAndCookSJ) -> Iterator[None]:
+    node = network.exc_neurons
+    old_plus, old_tau = node.theta_plus, node.tau_theta
+    node.theta_plus, node.tau_theta = 0.0, float("inf")
+    try:
+        yield
+    finally:
+        node.theta_plus, node.tau_theta = old_plus, old_tau
+
+
+@torch.no_grad()
+def encode(image: Tensor, args: argparse.Namespace, device: torch.device) -> Tensor:
+    return poisson_encode(
+        image.to(device, non_blocking=True), args.time_steps, args.max_rate_hz, 1.0
+    )
+
+
+def spike_sequence(ae: Tensor) -> List[int]:
+    """Convert ``[T,1,N]`` spikes into a deterministic time-ordered sequence."""
+    if ae.ndim == 2:
+        ae = ae.unsqueeze(1)
+    events = ae[:, 0].nonzero(as_tuple=False)
+    # nonzero() is lexicographically ordered: time first, neuron id second.
+    return [int(neuron) for neuron in events[:, 1].detach().cpu().tolist()]
+
+
+@torch.no_grad()
+def run_evaluation_sample(network, image, args, device):
+    """Encode until output spikes occur or the retry budget is exhausted."""
+    image = image.to(device, non_blocking=True)
+    for attempt in range(args.max_retries + 1):
+        spikes = poisson_encode(
+            image, args.time_steps, args.max_rate_hz, 1.0)
+        sequence = spike_sequence(network(spikes, learn=False)["Ae"])
+        network.reset_state()
+        if sequence:
+            return sequence, attempt
+    return [], args.max_retries
+
+
+@torch.no_grad()
+def train_unsupervised(network, train_loader, args, device):
+    history = []
+    physical = network.connection_mask
+    for epoch in range(1, args.epochs + 1):
+        epoch_start = network.significant_update_counts.clone()
+        total_spikes = examples = 0
+        progress = tqdm(train_loader, desc=f"Local STDP {epoch}/{args.epochs}")
+        for image, _ in progress:
+            output = network(encode(image, args, device), learn=True)
+            sample_spikes = int(output["Ae"].sum().item())
+            total_spikes += sample_spikes
+            examples += 1
+            network.reset_state()
+            progress.set_postfix(spikes=sample_spikes, mean=f"{total_spikes/examples:.1f}")
+            if args.stress_save_every and examples % args.stress_save_every == 0:
+                np.save(args.output_dir / f"significant_update_counts_epoch_{epoch:03d}_sample_{examples:06d}.npy",
+                        network.significant_update_counts.cpu().numpy())
+        counts = network.significant_update_counts
+        np.save(args.output_dir / f"significant_update_counts_epoch_{epoch:03d}.npy",
+                counts.cpu().numpy())
+        history.append({
+            "epoch": epoch, "training_examples": examples,
+            "mean_excitatory_spikes": total_spikes / max(examples, 1),
+            "significant_updates_this_epoch": int((counts - epoch_start)[physical].sum()),
+            "cumulative_significant_updates": int(counts[physical].sum()),
+            "mean_updates_per_synapse": float(counts[physical].double().mean()),
+            "max_updates_per_synapse": int(counts[physical].max()),
+        })
+    return history
+
+
+@torch.no_grad()
+def build_ngram_tables(network, assign_loader, n_classes, args, device):
+    pair_counts: DefaultDict[Tuple[int, int], np.ndarray] = defaultdict(
+        lambda: np.zeros(n_classes, dtype=np.float64)
+    )
+    neuron_counts = np.zeros((network.n_neurons, n_classes), dtype=np.float64)
+    examples = 0
+    retry_stats = {"retried_samples": 0, "total_retries": 0,
+                   "silent_after_retries": 0}
+    with frozen_theta(network):
+        for image, label in tqdm(assign_loader, desc="Building hard/soft 2-gram tables"):
+            target = int(label.item())
+            if args.dataset == "emnist_letters":
+                target -= 1  # TorchVision EMNIST letters labels are 1..26.
+            sequence, retries = run_evaluation_sample(
+                network, image, args, device)
+            retry_stats["retried_samples"] += int(retries > 0)
+            retry_stats["total_retries"] += retries
+            retry_stats["silent_after_retries"] += int(not sequence)
+            for neuron in sequence:
+                neuron_counts[neuron, target] += 1.0
+            for pair in zip(sequence, sequence[1:]):
+                pair_counts[pair][target] += 1.0
+            examples += 1
+    pair_labels = {pair: int(counts.argmax()) for pair, counts in pair_counts.items()}
+    neuron_labels = neuron_counts.argmax(axis=1)
+    neuron_labels[neuron_counts.sum(axis=1) == 0] = -1
+    return pair_labels, neuron_labels, dict(pair_counts), neuron_counts, examples, retry_stats
+
+
+def predict_2gram(sequence: Sequence[int], pair_counts, neuron_counts,
+                  n_classes: int, soft: bool):
+    votes = np.zeros(n_classes, dtype=np.float64)
+    recognized = 0
+    for pair in zip(sequence, sequence[1:]):
+        counts = pair_counts.get(pair)
+        if counts is None:
+            continue
+        if soft:
+            votes += counts / counts.sum()
+        else:
+            votes[int(counts.argmax())] += 1.0
+        recognized += 1
+    used_fallback = recognized == 0
+    if used_fallback:
+        for neuron in sequence:
+            counts = neuron_counts[neuron]
+            if counts.sum() == 0:
+                continue
+            if soft:
+                votes += counts / counts.sum()
+            else:
+                votes[int(counts.argmax())] += 1.0
+    return int(votes.argmax()), votes, recognized, used_fallback
+
+
+def classification_metrics(confusion: np.ndarray):
+    total = int(confusion.sum())
+    recalls = np.diag(confusion) / np.maximum(confusion.sum(axis=1), 1)
+    precision = np.diag(confusion) / np.maximum(confusion.sum(axis=0), 1)
+    f1 = 2 * precision * recalls / np.maximum(precision + recalls, 1e-12)
+    return {
+        "accuracy": float(np.trace(confusion) / max(total, 1)),
+        "balanced_accuracy": float(recalls.mean()),
+        "macro_f1": float(f1.mean()),
+        "correct": int(np.trace(confusion)), "tested": total,
+    }
+
+
+@torch.no_grad()
+def evaluate(network, test_loader, pair_counts, neuron_counts, n_classes, args, device):
+    matrices = {
+        "soft_2gram": np.zeros((n_classes, n_classes), dtype=np.int64),
+    }
+    details = {name: {"recognized_pairs": 0, "fallback_samples": 0,
+                      "silent_samples": 0, "retried_samples": 0,
+                      "total_retries": 0} for name in matrices}
+    with frozen_theta(network):
+        for image, label in tqdm(test_loader, desc="Hard + soft 2-gram test"):
+            sequence, retries = run_evaluation_sample(
+                network, image, args, device)
+            target = int(label.item()) - (1 if args.dataset == "emnist_letters" else 0)
+            for name, soft in (("soft_2gram", True),):
+                prediction, _, recognized, fallback = predict_2gram(
+                    sequence, pair_counts, neuron_counts, n_classes, soft)
+                matrices[name][target, prediction] += 1
+                details[name]["recognized_pairs"] += recognized
+                details[name]["fallback_samples"] += int(fallback)
+                details[name]["silent_samples"] += int(not sequence)
+                details[name]["retried_samples"] += int(retries > 0)
+                details[name]["total_retries"] += retries
+    metrics = {name: {**classification_metrics(matrix), **details[name]}
+               for name, matrix in matrices.items()}
+    return metrics, matrices
+
+
+def save_csv(rows: list[dict], path: Path) -> None:
+    if not rows:
+        return
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
 
 
-def main():
+def plot_local_maps(network, values: Tensor, path: Path, title: str,
+                    max_neurons: int, cmap: str) -> None:
+    values = values.detach().cpu()
+    mask = network.connection_mask.detach().cpu()
+    count = min(network.n_neurons, max_neurons)
+    indices = np.linspace(0, network.n_neurons - 1, count, dtype=int)
+    columns = int(np.ceil(np.sqrt(count)))
+    rows = int(np.ceil(count / columns))
+    valid = values[mask]
+    lo, hi = float(valid.min()), float(valid.max())
+    if hi <= lo:
+        hi = lo + 1.0
+    fig, axes = plt.subplots(rows, columns, figsize=(columns, rows), squeeze=False)
+    for axis in axes.flat:
+        axis.axis("off")
+    for axis, neuron in zip(axes.flat, indices):
+        image = np.full(network.n_input, np.nan, dtype=np.float32)
+        connected = mask[neuron].numpy()
+        image[connected] = values[neuron, connected].numpy()
+        axis.imshow(image.reshape(network.input_shape), cmap=cmap,
+                    norm=Normalize(lo, hi), interpolation="nearest")
+    fig.suptitle(f"{title} (showing {count}/{network.n_neurons} neurons)")
+    fig.tight_layout(rect=(0, 0, 1, 0.97), pad=0.08)
+    fig.savefig(path, dpi=200, bbox_inches="tight")
+    plt.close(fig)
+
+
+def plot_aggregate_heatmap(network, values: Tensor, path: Path, title: str) -> None:
+    values, mask = values.detach().cpu().float(), network.connection_mask.cpu()
+    aggregate = (values * mask).sum(dim=0) / mask.sum(dim=0).clamp_min(1)
+    fig, axis = plt.subplots(figsize=(6, 5))
+    image = axis.imshow(aggregate.reshape(network.input_shape), cmap="magma")
+    axis.set_title(title)
+    axis.axis("off")
+    fig.colorbar(image, ax=axis)
+    fig.tight_layout()
+    fig.savefig(path, dpi=200, bbox_inches="tight")
+    plt.close(fig)
+
+
+def plot_confusion(confusion, accuracy, class_names, path, method="2-gram"):
+    normalized = confusion / np.maximum(confusion.sum(axis=1, keepdims=True), 1)
+    size = max(7, len(class_names) * 0.42)
+    fig, axis = plt.subplots(figsize=(size, size))
+    image = axis.imshow(normalized, cmap="Blues", vmin=0, vmax=1)
+    if len(class_names) <= 10:
+        for true in range(len(class_names)):
+            for pred in range(len(class_names)):
+                value = normalized[true, pred]
+                axis.text(pred, true, f"{value:.2f}", ha="center", va="center",
+                          color="white" if value > 0.5 else "black", fontsize=8)
+    axis.set(title=f"{method} classification — accuracy {accuracy:.3%}",
+             xlabel="Predicted", ylabel="True")
+    axis.set_xticks(range(len(class_names)), class_names, rotation=90)
+    axis.set_yticks(range(len(class_names)), class_names)
+    fig.colorbar(image, ax=axis, label="Fraction of true class")
+    fig.tight_layout()
+    fig.savefig(path, dpi=200, bbox_inches="tight")
+    plt.close(fig)
+
+
+def main() -> None:
     args = parse_args()
-    core.seed_everything(args.seed)
-    device = core.choose_device(args.device)
+    if args.output_dir is None:
+        args.output_dir = Path("results/local_stress") / args.dataset
+    if args.output_dir.exists() and any(args.output_dir.iterdir()):
+        raise FileExistsError(f"Output directory already contains files: {args.output_dir}")
+    if args.theta_scale < 0:
+        raise ValueError("--theta-scale must be non-negative")
+    if args.max_retries < 0:
+        raise ValueError("--max-retries must be non-negative")
+    if args.tau <= 0:
+        raise ValueError("--tau must be positive")
+    if args.tau_theta <= 0:
+        raise ValueError("--tau-theta must be positive")
+    if args.epochs <= 0 or args.stress_save_every < 0:
+        raise ValueError("--epochs must be positive and --stress-save-every non-negative")
+    seed_everything(args.seed)
+    device = choose_device(args.device)
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    experiment_dir = args.output_dir
-    with (experiment_dir / "config.json").open("w", encoding="utf-8") as file:
-        json.dump({**vars(args), "data_dir": str(args.data_dir),
-                   "output_dir": str(experiment_dir), "dataset_order": DATASETS},
-                  file, indent=2)
+    train_set, test_set, class_names = make_datasets(args)
+    train_loader = loader(train_set, args.train_limit, True, args.num_workers)
+    assign_loader = loader(train_set, args.assign_limit, False, args.num_workers)
+    test_loader = loader(test_set, args.test_limit, False, args.num_workers)
     network = LocalDiehlAndCookSJ(
-        input_shape=(args.crop_size, args.crop_size), kernel_size=args.kernel_size,
-        stride=args.stride, n_filters=args.n_filters, local_inh=args.local_inhibition,
-        nu=(args.nu_pre, args.nu_post), norm=args.norm, theta_plus=args.theta_plus,
-        tau=args.tau, tau_theta=args.tau_theta,
+        input_shape=(args.crop_size, args.crop_size),
+        kernel_size=args.kernel_size,
+        stride=args.stride,
+        n_filters=args.n_filters,
+        local_inh=args.local_inhibition,
+        nu=(args.nu_pre, args.nu_post),
+        norm=args.norm,
+        theta_plus=args.theta_plus,
+        tau=args.tau,
+        tau_theta=args.tau_theta,
         significant_update_threshold=args.significant_update_threshold,
     ).to(device)
-    physical = network.connection_mask.detach().cpu().numpy()
-    summary = []
+    print(f"Device: {device}")
+    print(f"Dataset: {args.dataset}; classes: {len(class_names)}")
+    print(f"Locations/filters/neurons: {network.n_locations}/{network.n_filters}/{network.n_neurons}")
+    print(f"Physical plastic synapses: {network.n_physical_synapses:,}")
+    print(f"Significant update: absolute effective |delta weight| >= {args.significant_update_threshold:g}")
+    print(f"Excitatory tau/tau_theta: {args.tau:g}/{args.tau_theta:g} ms")
+    print(f"Train/assign/test: {len(train_loader)}/{len(assign_loader)}/{len(test_loader)}")
 
-    for stage, dataset_name in enumerate(DATASETS, start=1):
-        args.dataset = dataset_name
-        stage_dir = experiment_dir / f"{stage:02d}_{dataset_name}"
-        stage_dir.mkdir()
-        args.output_dir = stage_dir  # Reuse training snapshots in this stage directory.
-        train_set, test_set, class_names = core.make_datasets(args)
-        mapping = np.arange(network.n_input, dtype=np.int64)
-        reference = np.zeros(network.n_input, dtype=np.float64)
-        if stage > 1:
-            reference = pixel_stress(network)
-            if args.remap_method != "no_remap":
-                if args.remap_method == "spread_stress" and not reference.any():
-                    raise ValueError("No significant updates so far; spread_stress has no stress map to use")
-                remapped = remap_inputs(
-                    train_set, mode=args.remap_method,
-                    stress_values=normalize_values(reference) if args.remap_method == "spread_stress" else None,
-                    n_samples=min(args.activity_samples, len(train_set)),
-                    seed=args.seed + stage, input_size=args.crop_size,
-                )
-                mapping = remapped.mapping.numpy()
-                train_set = remapped
-                test_set = RemappedDataset(test_set, mapping, args.remap_method,
-                                           input_size=args.crop_size)
-                if remapped.pixel_activity is not None:
-                    np.save(stage_dir / "unremapped_input_activity.npy", remapped.pixel_activity)
-        np.save(stage_dir / "input_permutation.npy", mapping)
-        np.save(stage_dir / "reference_pixel_stress.npy", reference)
-        start_counts = network.significant_update_counts.detach().cpu().numpy().copy()
-        train_loader = core.loader(train_set, args.train_limit, True, args.num_workers)
-        assign_loader = core.loader(train_set, args.assign_limit, False, args.num_workers)
-        test_loader = core.loader(test_set, args.test_limit, False, args.num_workers)
-        print(f"Stage {stage}/{len(DATASETS)}: {dataset_name}, remap="
-              f"{'identity' if stage == 1 else args.remap_method}, "
-              f"train/assign/test={len(train_loader)}/{len(assign_loader)}/{len(test_loader)}")
-        history = core.train_unsupervised(network, train_loader, args, device)
-        end_counts = network.significant_update_counts.detach().cpu().numpy().copy()
-        incremental = end_counts - start_counts
-        np.save(stage_dir / "incremental_significant_updates.npy", incremental)
-        np.save(stage_dir / "cumulative_significant_updates.npy", end_counts)
-        np.save(stage_dir / "connection_mask.npy", physical)
-        save_histogram(stage_dir, incremental, end_counts, physical)
-
-        # Rebuild a readout for this dataset, using the same permutation on
-        # assignment and test images. Restore theta before continuing training.
-        original_theta = network.exc_neurons.theta.detach().clone()
-        with torch.no_grad():
-            network.exc_neurons.theta.mul_(args.theta_scale)
-        try:
-            pair_labels, neuron_labels, pair_counts, neuron_counts, n_assigned, retry_stats = (
-                core.build_ngram_tables(network, assign_loader, len(class_names), args, device)
-            )
-            eval_metrics, matrices = core.evaluate(
-                network, test_loader, pair_counts, neuron_counts,
-                len(class_names), args, device,
-            )
-        finally:
-            with torch.no_grad():
-                network.exc_neurons.theta.copy_(original_theta)
-        result = eval_metrics["soft_2gram"]
-        np.save(stage_dir / "soft_2gram_confusion.npy", matrices["soft_2gram"])
-        np.save(stage_dir / "two_gram_labels.npy",
-                np.asarray([(a, b, label) for (a, b), label in pair_labels.items()],
-                           dtype=np.int64).reshape(-1, 3))
-        np.save(stage_dir / "neuron_fallback_labels.npy", neuron_labels)
-        core.save_csv(history, stage_dir / "training_history.csv")
-        core.plot_confusion(matrices["soft_2gram"], result["accuracy"], class_names,
-                            stage_dir / "soft_2gram_confusion.png", "Soft 2-gram")
-        core.plot_local_maps(network, network.input_exc.weight,
-                             stage_dir / "local_weight_heatmaps.png", "Learned local receptive fields",
-                             args.max_plotted_neurons, "hot")
-        row = {
-            "stage": stage, "dataset": dataset_name,
-            "remap_method": "identity" if stage == 1 else args.remap_method,
-            "accuracy": result["accuracy"], "balanced_accuracy": result["balanced_accuracy"],
-            "macro_f1": result["macro_f1"], "tested": result["tested"],
-            "assignment_examples": n_assigned,
-            "learned_two_grams": len(pair_labels),
-            "incremental_significant_updates": int(incremental[physical].sum()),
-            "cumulative_significant_updates": int(end_counts[physical].sum()),
-            "incremental_mean_per_synapse": float(incremental[physical].mean()),
-            "cumulative_mean_per_synapse": float(end_counts[physical].mean()),
-            "theta_scale_for_evaluation": args.theta_scale,
+    history = train_unsupervised(network, train_loader, args, device)
+    counts = network.significant_update_counts.detach().cpu().numpy()
+    np.save(args.output_dir / "cumulative_significant_updates.npy", counts)
+    np.save(args.output_dir / "connection_mask.npy", network.connection_mask.cpu().numpy())
+    # Preserve the actual trained theta in the checkpoint. Scaling is applied
+    # only to the post-training assignment and evaluation operating point.
+    original_theta = network.exc_neurons.theta.detach().clone()
+    with torch.no_grad():
+        network.exc_neurons.theta.mul_(args.theta_scale)
+        scaled_theta = network.exc_neurons.theta
+        theta_stats = {
+            "scale": args.theta_scale,
+            "original_min": float(original_theta.min().item()),
+            "original_mean": float(original_theta.mean().item()),
+            "original_max": float(original_theta.max().item()),
+            "scaled_min": float(scaled_theta.min().item()),
+            "scaled_mean": float(scaled_theta.mean().item()),
+            "scaled_max": float(scaled_theta.max().item()),
+            "effective_threshold_mean": float(
+                network.exc_neurons.v_threshold + scaled_theta.mean().item()),
         }
-        with (stage_dir / "metrics.json").open("w", encoding="utf-8") as file:
-            json.dump({**row, "soft_2gram": result,
-                       "assignment_retry_stats": retry_stats,
-                       "class_names": class_names}, file, indent=2)
-        with (stage_dir / "config.json").open("w", encoding="utf-8") as file:
-            json.dump({**vars(args), "data_dir": str(args.data_dir),
-                       "output_dir": str(stage_dir), "dataset_order": DATASETS,
-                       "emnist_letters_subset": "A-J" if stage == 3 else None}, file, indent=2)
-        torch.save({"model_state_dict": network.state_dict(), "stage": stage,
-                    "dataset": dataset_name, "args": vars(args),
-                    "class_names": class_names, "accuracy": result["accuracy"]},
-                   stage_dir / "local_diehl_cook.pth")
-        summary.append(row)
-        save_summary(experiment_dir, summary)
-        print(f"{dataset_name}: soft 2-gram accuracy {result['accuracy']:.3%}; "
-              f"updates on stage {row['incremental_significant_updates']:,}")
-    print(f"Results saved in: {experiment_dir.resolve()}")
+    print(f"Evaluation theta scale: {args.theta_scale:g} | mean: "
+          f"{theta_stats['original_mean']:.3f} -> {theta_stats['scaled_mean']:.3f}")
+    print(f"Silent-sample retries: {args.max_retries}")
+
+    pair_labels, neuron_labels, pair_counts, neuron_counts, assignment_examples, assignment_retry_stats = build_ngram_tables(
+        network, assign_loader, len(class_names), args, device
+    )
+    eval_metrics, confusion_matrices = evaluate(
+        network, test_loader, pair_counts, neuron_counts, len(class_names), args, device
+    )
+
+    serial_pair_labels = np.array(
+        [(a, b, label) for (a, b), label in pair_labels.items()], dtype=np.int64
+    ).reshape(-1, 3)
+    np.save(args.output_dir / "two_gram_labels.npy", serial_pair_labels)
+    np.save(args.output_dir / "neuron_fallback_labels.npy", neuron_labels)
+    np.save(args.output_dir / "soft_2gram_confusion.npy",
+            confusion_matrices["soft_2gram"])
+    # Undo post-training calibration before saving the learned model.
+    with torch.no_grad():
+        network.exc_neurons.theta.copy_(original_theta)
+    checkpoint = {
+        "model_state_dict": network.state_dict(), "args": vars(args),
+        "class_names": class_names, "two_gram_labels": serial_pair_labels,
+        "neuron_fallback_labels": neuron_labels,
+        "accuracy": eval_metrics["soft_2gram"]["accuracy"],
+        "confusion_matrix": confusion_matrices["soft_2gram"],
+        "evaluation_metrics": eval_metrics, "evaluation_theta": theta_stats,
+    }
+    torch.save(checkpoint, args.output_dir / "local_diehl_cook.pth")
+    save_csv(history, args.output_dir / "training_history.csv")
+    plot_local_maps(network, network.input_exc.weight,
+                    args.output_dir / "local_weight_heatmaps.png",
+                    "Learned local receptive fields", args.max_plotted_neurons, "hot")
+    plot_aggregate_heatmap(network, network.input_exc.weight,
+                           args.output_dir / "mean_weight_by_input_pixel.png",
+                           "Mean learned weight by input pixel")
+    plot_confusion(confusion_matrices["soft_2gram"],
+                   eval_metrics["soft_2gram"]["accuracy"], class_names,
+                   args.output_dir / "soft_2gram_confusion.png", "Soft 2-gram")
+    metrics = {
+        "dataset": args.dataset,
+        "accuracy": eval_metrics["soft_2gram"]["accuracy"],
+        "correct": eval_metrics["soft_2gram"]["correct"],
+        "tested": eval_metrics["soft_2gram"]["tested"],
+        "primary_evaluation": "soft_2gram",
+        "n_locations": network.n_locations, "n_filters_per_location": network.n_filters,
+        "n_output_neurons": network.n_neurons,
+        "n_physical_plastic_synapses": network.n_physical_synapses,
+        "stress_definition": "absolute effective weight change >= threshold per simulation step",
+        "significant_update_threshold": args.significant_update_threshold,
+        "cumulative_significant_updates": int(counts[network.connection_mask.cpu().numpy()].sum()),
+        "emnist_letters_subset": "A-J" if args.dataset == "emnist_letters" else None,
+        "tau": args.tau, "tau_theta": args.tau_theta,
+        "learned_two_grams": len(pair_labels),
+        "assignment_examples": assignment_examples,
+        "assignment_retry_stats": assignment_retry_stats,
+        "max_retries": args.max_retries, "theta": theta_stats,
+        **eval_metrics,
+    }
+    with (args.output_dir / "metrics.json").open("w", encoding="utf-8") as handle:
+        json.dump(metrics, handle, indent=2)
+    with (args.output_dir / "config.json").open("w", encoding="utf-8") as handle:
+        json.dump({**vars(args), "data_dir": str(args.data_dir),
+                   "output_dir": str(args.output_dir)}, handle, indent=2)
+    print(json.dumps(metrics, indent=2))
+    print(f"Results saved in: {args.output_dir.resolve()}")
 
 
 if __name__ == "__main__":
