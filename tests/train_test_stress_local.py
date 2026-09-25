@@ -34,7 +34,7 @@ from network.local_spikingjelly_diehl_cook import (
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--dataset", choices=("mnist", "fashion_mnist", "kmnist", "emnist_letters"),
+        "--dataset", choices=("mnist", "kmnist", "emnist_letters"),
         required=True,
     )
     parser.add_argument("--data-dir", type=Path, default=Path("./datasets"))
@@ -106,10 +106,6 @@ def make_datasets(args: argparse.Namespace):
         train = datasets.MNIST(train=True, **common)
         test = datasets.MNIST(train=False, **common)
         class_names = [str(i) for i in range(10)]
-    elif args.dataset == "fashion_mnist":
-        train = datasets.FashionMNIST(train=True, **common)
-        test = datasets.FashionMNIST(train=False, **common)
-        class_names = list(train.classes)
     elif args.dataset == "kmnist":
         train = datasets.KMNIST(train=True, **common)
         test = datasets.KMNIST(train=False, **common)

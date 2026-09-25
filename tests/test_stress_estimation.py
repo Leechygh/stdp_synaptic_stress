@@ -109,7 +109,7 @@ def main():
     args.stride = int(config["stride"])
     args.n_filters = int(config["n_filters"])
     dataset_name = config["dataset"]
-    if dataset_name not in ("mnist", "fashion_mnist", "kmnist", "emnist_letters"):
+    if dataset_name not in ("mnist", "kmnist", "emnist_letters"):
         raise ValueError(f"Unsupported dataset in run configuration: {dataset_name}")
     if args.output_dir is None:
         args.output_dir = args.run_dir / "stress_estimation"
@@ -143,7 +143,6 @@ def main():
 
     dataset_class = {
         "mnist": datasets.MNIST,
-        "fashion_mnist": datasets.FashionMNIST,
         "kmnist": datasets.KMNIST,
         "emnist_letters": datasets.EMNIST,
     }[dataset_name]
