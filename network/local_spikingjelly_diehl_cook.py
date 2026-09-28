@@ -167,6 +167,8 @@ class LocalDiehlAndCookSJ(nn.Module):
         inh_threshold: float = -40.0,
         tau_trace: float = 20.0,
         significant_update_threshold: float = 0.01,
+        failure_mode: str = "none",
+        failure_after_updates: int = 1000,
     ) -> None:
         super().__init__()
         self.input_shape = tuple(map(int, input_shape))
@@ -192,6 +194,12 @@ class LocalDiehlAndCookSJ(nn.Module):
         self.norm = float(norm if norm is not None else 0.1 * kernel_size * kernel_size)
         self.tau_trace = float(tau_trace)
         self.significant_update_threshold = float(significant_update_threshold)
+        self.failure_mode = failure_mode.lower()
+        self.failure_after_updates = int(failure_after_updates)
+        if self.failure_mode not in ("none", "hrs", "lrs"):
+            raise ValueError("failure_mode must be none, hrs or lrs")
+        if self.failure_after_updates <= 0:
+            raise ValueError("failure_after_updates must be positive")
         if not 0.0 < self.significant_update_threshold <= self.w_max - self.w_min:
             raise ValueError("significant_update_threshold must be positive and at most the weight range")
         self.register_buffer("connection_mask", mask)
@@ -229,6 +237,8 @@ class LocalDiehlAndCookSJ(nn.Module):
             "significant_update_counts",
             torch.zeros(self.n_neurons, self.n_input, dtype=torch.int64),
         )
+        # Stored in checkpoints so failures persist across training stages.
+        self.register_buffer("failed_synapses", torch.zeros_like(mask, dtype=torch.bool))
         self.normalize_weights()
 
     @property
@@ -247,10 +257,23 @@ class LocalDiehlAndCookSJ(nn.Module):
     def normalize_weights(self) -> None:
         w = self.input_exc.weight
         mask = self.connection_mask.to(w.dtype)
-        w.mul_(mask)
-        connected_sum = (w * mask).sum(dim=1, keepdim=True).clamp_min(1e-12)
-        w.mul_(self.norm / connected_sum)
+        active = self.connection_mask & ~self.failed_synapses
+        active_float = active.to(w.dtype)
+        # A failed device is fixed; only healthy devices may be rescaled.
+        fixed_sum = (w * self.failed_synapses).sum(dim=1, keepdim=True)
+        active_sum = (w * active_float).sum(dim=1, keepdim=True)
+        target = (self.norm - fixed_sum).clamp_min(0)
+        scale = torch.where(active_sum > 0, target / active_sum.clamp_min(1e-12),
+                            torch.ones_like(active_sum))
+        w.mul_(torch.where(active, scale.expand_as(w), torch.ones_like(w)))
         w.clamp_(self.w_min, self.w_max).mul_(mask)
+        self.enforce_failures()
+
+    @torch.no_grad()
+    def enforce_failures(self) -> None:
+        if self.failure_mode != "none":
+            stuck_weight = self.w_min if self.failure_mode == "hrs" else self.w_max
+            self.input_exc.weight.masked_fill_(self.failed_synapses, stuck_weight)
 
     @torch.no_grad()
     def stdp_step(self, x_spike: Tensor, exc_spike: Tensor) -> None:
@@ -260,17 +283,20 @@ class LocalDiehlAndCookSJ(nn.Module):
         depression = torch.einsum("bi,bj->bij", self.post_trace, x_spike)
         potentiation = torch.einsum("bi,bj->bij", exc_spike, self.pre_trace)
         dw = (-self.nu_pre * depression + self.nu_post * potentiation).mean(dim=0)
-        mask = self.connection_mask.to(dw.dtype)
+        active = self.connection_mask & ~self.failed_synapses
+        mask = active.to(dw.dtype)
         before = self.input_exc.weight.clone()
         self.input_exc.weight.add_(dw * mask)
         self.input_exc.weight.clamp_(self.w_min, self.w_max).mul_(mask)
         self.normalize_weights()
         # Measure the actual effective update, including normalization and
         # clipping, against an absolute weight-change threshold.
-        self.significant_update_counts.add_(
-            ((self.input_exc.weight - before).abs() >= self.significant_update_threshold)
-            & self.connection_mask
-        )
+        significant = ((self.input_exc.weight - before).abs() >= self.significant_update_threshold) & active
+        self.significant_update_counts.add_(significant)
+        if self.failure_mode != "none":
+            newly_failed = active & (self.significant_update_counts >= self.failure_after_updates)
+            self.failed_synapses.logical_or_(newly_failed)
+            self.enforce_failures()
 
     def single_step(self, x_spike: Tensor, *, learn: bool = False) -> Tuple[Tensor, Tensor]:
         x_spike = x_spike.to(dtype=self.input_exc.weight.dtype)
@@ -324,6 +350,8 @@ class LocalDiehlAndCookSJ(nn.Module):
 
     @torch.no_grad()
     def reset_significant_update_counts(self) -> None:
+        if self.failed_synapses.any():
+            raise RuntimeError("Cannot clear stress counts while synapses have failed")
         self.significant_update_counts.zero_()
 
 

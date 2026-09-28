@@ -28,6 +28,8 @@ DATASETS = ("mnist", "kmnist", "emnist_letters")
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--remap-method", choices=("no_remap", "random", "spread_stress"), required=True)
+    p.add_argument("--rounds", type=int, default=1,
+                   help="Repeat the MNIST -> KMNIST -> EMNIST A-J sequence this many times")
     p.add_argument("--data-dir", type=Path, default=Path("datasets"))
     p.add_argument("--output-dir", type=Path, default=None)
     p.add_argument("--crop-size", type=int, default=20)
@@ -51,6 +53,9 @@ def parse_args():
     p.add_argument("--max-retries", type=int, default=2)
     p.add_argument("--local-inhibition", type=float, default=17.5)
     p.add_argument("--significant-update-threshold", type=float, default=0.01)
+    p.add_argument("--failure-mode", choices=("none", "hrs", "lrs"), default="none",
+                   help="HRS sticks at w_min; LRS sticks at w_max")
+    p.add_argument("--failure-after-updates", type=int, default=1000)
     p.add_argument("--stress-save-every", type=int, default=10000)
     p.add_argument("--activity-samples", type=int, default=1000,
                    help="Unremapped training images used to estimate input activity")
@@ -60,11 +65,13 @@ def parse_args():
     p.add_argument("--device", choices=("auto", "cpu", "cuda"), default="cpu")
     args = p.parse_args()
     if args.output_dir is None:
-        args.output_dir = Path("results/local_sequence") / args.remap_method
+        args.output_dir = (Path("results/local_sequence") / args.remap_method
+                           if args.failure_mode == "none" else
+                           Path("results/local_sequence") / args.failure_mode / args.remap_method)
     if args.output_dir.exists() and any(args.output_dir.iterdir()):
         p.error(f"Output directory must be empty: {args.output_dir}")
-    if args.epochs <= 0 or args.activity_samples <= 0:
-        p.error("--epochs and --activity-samples must be positive")
+    if args.epochs <= 0 or args.activity_samples <= 0 or args.rounds <= 0 or args.failure_after_updates <= 0:
+        p.error("--epochs, --activity-samples, --rounds and --failure-after-updates must be positive")
     if args.stress_save_every < 0 or args.max_retries < 0 or args.theta_scale < 0:
         p.error("Stress save interval, retries and theta scale must be nonnegative")
     if args.crop_size <= 0 or args.kernel_size > args.crop_size:
@@ -121,11 +128,12 @@ def main():
         nu=(args.nu_pre, args.nu_post), norm=args.norm, theta_plus=args.theta_plus,
         tau=args.tau, tau_theta=args.tau_theta,
         significant_update_threshold=args.significant_update_threshold,
+        failure_mode=args.failure_mode, failure_after_updates=args.failure_after_updates,
     ).to(device)
     physical = network.connection_mask.detach().cpu().numpy()
     summary = []
 
-    for stage, dataset_name in enumerate(DATASETS, start=1):
+    for stage, dataset_name in enumerate(DATASETS * args.rounds, start=1):
         args.dataset = dataset_name
         stage_dir = experiment_dir / f"{stage:02d}_{dataset_name}"
         stage_dir.mkdir()
@@ -153,17 +161,20 @@ def main():
         np.save(stage_dir / "input_permutation.npy", mapping)
         np.save(stage_dir / "reference_pixel_stress.npy", reference)
         start_counts = network.significant_update_counts.detach().cpu().numpy().copy()
+        start_failed = network.failed_synapses.detach().cpu().numpy().copy()
         train_loader = core.loader(train_set, args.train_limit, True, args.num_workers)
         assign_loader = core.loader(train_set, args.assign_limit, False, args.num_workers)
         test_loader = core.loader(test_set, args.test_limit, False, args.num_workers)
-        print(f"Stage {stage}/{len(DATASETS)}: {dataset_name}, remap="
+        print(f"Stage {stage}/{len(DATASETS) * args.rounds}: {dataset_name}, remap="
               f"{'identity' if stage == 1 else args.remap_method}, "
               f"train/assign/test={len(train_loader)}/{len(assign_loader)}/{len(test_loader)}")
         history = core.train_unsupervised(network, train_loader, args, device)
         end_counts = network.significant_update_counts.detach().cpu().numpy().copy()
+        end_failed = network.failed_synapses.detach().cpu().numpy().copy()
         incremental = end_counts - start_counts
         np.save(stage_dir / "incremental_significant_updates.npy", incremental)
         np.save(stage_dir / "cumulative_significant_updates.npy", end_counts)
+        np.save(stage_dir / "failed_synapses.npy", end_failed)
         np.save(stage_dir / "connection_mask.npy", physical)
         save_histogram(stage_dir, incremental, end_counts, physical)
 
@@ -197,7 +208,10 @@ def main():
                              args.max_plotted_neurons, "hot")
         row = {
             "stage": stage, "dataset": dataset_name,
+            "round": (stage - 1) // len(DATASETS) + 1,
             "remap_method": "identity" if stage == 1 else args.remap_method,
+            "failure_mode": args.failure_mode,
+            "failure_after_updates": args.failure_after_updates,
             "accuracy": result["accuracy"], "balanced_accuracy": result["balanced_accuracy"],
             "macro_f1": result["macro_f1"], "tested": result["tested"],
             "assignment_examples": n_assigned,
@@ -206,6 +220,9 @@ def main():
             "cumulative_significant_updates": int(end_counts[physical].sum()),
             "incremental_mean_per_synapse": float(incremental[physical].mean()),
             "cumulative_mean_per_synapse": float(end_counts[physical].mean()),
+            "new_failed_synapses": int((end_failed & ~start_failed & physical).sum()),
+            "cumulative_failed_synapses": int((end_failed & physical).sum()),
+            "failed_fraction": float((end_failed & physical).sum() / physical.sum()),
             "theta_scale_for_evaluation": args.theta_scale,
         }
         with (stage_dir / "metrics.json").open("w", encoding="utf-8") as file:
@@ -215,7 +232,7 @@ def main():
         with (stage_dir / "config.json").open("w", encoding="utf-8") as file:
             json.dump({**vars(args), "data_dir": str(args.data_dir),
                        "output_dir": str(stage_dir), "dataset_order": DATASETS,
-                       "emnist_letters_subset": "A-J" if stage == 3 else None}, file, indent=2)
+                       "emnist_letters_subset": "A-J" if dataset_name == "emnist_letters" else None}, file, indent=2)
         torch.save({"model_state_dict": network.state_dict(), "stage": stage,
                     "dataset": dataset_name, "args": vars(args),
                     "class_names": class_names, "accuracy": result["accuracy"]},
@@ -223,6 +240,7 @@ def main():
         summary.append(row)
         save_summary(experiment_dir, summary)
         print(f"{dataset_name}: soft 2-gram accuracy {result['accuracy']:.3%}; "
+              f"failed {row['cumulative_failed_synapses']:,}/{network.n_physical_synapses:,}; "
               f"updates on stage {row['incremental_significant_updates']:,}")
     print(f"Results saved in: {experiment_dir.resolve()}")
 

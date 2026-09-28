@@ -70,6 +70,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--local-inhibition", type=float, default=17.5)
     parser.add_argument("--significant-update-threshold", type=float, default=0.01,
                         help="Absolute change in effective weight per simulation step")
+    parser.add_argument("--failure-mode", choices=("none", "hrs", "lrs"), default="none",
+                        help="HRS sticks at w_min; LRS sticks at w_max")
+    parser.add_argument("--failure-after-updates", type=int, default=1000,
+                        help="Cumulative significant updates before permanent failure")
     parser.add_argument("--stress-save-every", type=int, default=10000,
                         help="Save cumulative counts every N training images (0: epoch ends only)")
     parser.add_argument("--max-plotted-neurons", type=int, default=400)
@@ -178,6 +182,7 @@ def train_unsupervised(network, train_loader, args, device):
     physical = network.connection_mask
     for epoch in range(1, args.epochs + 1):
         epoch_start = network.significant_update_counts.clone()
+        failures_at_start = int(network.failed_synapses[physical].sum())
         total_spikes = examples = 0
         progress = tqdm(train_loader, desc=f"Local STDP {epoch}/{args.epochs}")
         for image, _ in progress:
@@ -200,6 +205,8 @@ def train_unsupervised(network, train_loader, args, device):
             "cumulative_significant_updates": int(counts[physical].sum()),
             "mean_updates_per_synapse": float(counts[physical].double().mean()),
             "max_updates_per_synapse": int(counts[physical].max()),
+            "new_failed_synapses": int(network.failed_synapses[physical].sum()) - failures_at_start,
+            "cumulative_failed_synapses": int(network.failed_synapses[physical].sum()),
         })
     return history
 
@@ -386,6 +393,8 @@ def main() -> None:
         raise ValueError("--tau-theta must be positive")
     if args.epochs <= 0 or args.stress_save_every < 0:
         raise ValueError("--epochs must be positive and --stress-save-every non-negative")
+    if args.failure_after_updates <= 0:
+        raise ValueError("--failure-after-updates must be positive")
     seed_everything(args.seed)
     device = choose_device(args.device)
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -405,6 +414,7 @@ def main() -> None:
         tau=args.tau,
         tau_theta=args.tau_theta,
         significant_update_threshold=args.significant_update_threshold,
+        failure_mode=args.failure_mode, failure_after_updates=args.failure_after_updates,
     ).to(device)
     print(f"Device: {device}")
     print(f"Dataset: {args.dataset}; classes: {len(class_names)}")
@@ -417,6 +427,7 @@ def main() -> None:
     history = train_unsupervised(network, train_loader, args, device)
     counts = network.significant_update_counts.detach().cpu().numpy()
     np.save(args.output_dir / "cumulative_significant_updates.npy", counts)
+    np.save(args.output_dir / "failed_synapses.npy", network.failed_synapses.cpu().numpy())
     np.save(args.output_dir / "connection_mask.npy", network.connection_mask.cpu().numpy())
     # Preserve the actual trained theta in the checkpoint. Scaling is applied
     # only to the post-training assignment and evaluation operating point.
@@ -487,6 +498,10 @@ def main() -> None:
         "stress_definition": "absolute effective weight change >= threshold per simulation step",
         "significant_update_threshold": args.significant_update_threshold,
         "cumulative_significant_updates": int(counts[network.connection_mask.cpu().numpy()].sum()),
+        "failure_mode": args.failure_mode,
+        "failure_after_updates": args.failure_after_updates,
+        "cumulative_failed_synapses": int(network.failed_synapses.sum()),
+        "failed_fraction": float(network.failed_synapses.sum().item() / network.n_physical_synapses),
         "emnist_letters_subset": "A-J" if args.dataset == "emnist_letters" else None,
         "tau": args.tau, "tau_theta": args.tau_theta,
         "learned_two_grams": len(pair_labels),
