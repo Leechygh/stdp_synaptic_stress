@@ -239,7 +239,42 @@ class LocalDiehlAndCookSJ(nn.Module):
         )
         # Stored in checkpoints so failures persist across training stages.
         self.register_buffer("failed_synapses", torch.zeros_like(mask, dtype=torch.bool))
+        # Destination physical group/input slot -> original image pixel.
+        self.register_buffer("input_routes", torch.arange(self.n_input).repeat(self.n_locations, 1))
+        self._routing_active = False
         self.normalize_weights()
+
+    @torch.no_grad()
+    def set_input_routes(self, routes) -> None:
+        routes = torch.as_tensor(routes, dtype=torch.long, device=self.input_routes.device)
+        if routes.shape != self.input_routes.shape:
+            raise ValueError(f"Expected routes {tuple(self.input_routes.shape)}, got {tuple(routes.shape)}")
+        if (routes < 0).any() or (routes >= self.n_input).any():
+            raise ValueError("Input routes contain invalid image-pixel indices")
+        # Every destination field must receive exactly one complete source field.
+        patch_pixels = [self.connection_mask[l * self.n_filters].nonzero().flatten()
+                        for l in range(self.n_locations)]
+        assigned = []
+        for location, pixels in enumerate(patch_pixels):
+            source = routes[location, pixels].sort().values
+            matches = [l for l, candidates in enumerate(patch_pixels)
+                       if torch.equal(source, candidates)]
+            if len(matches) != 1:
+                raise ValueError("Each field must receive a permutation of one complete source field")
+            assigned.append(matches[0])
+        if len(set(assigned)) != self.n_locations:
+            raise ValueError("Source fields must be assigned one-to-one")
+        self.input_routes.copy_(routes)
+        self._routing_active = not torch.equal(routes, torch.arange(self.n_input, device=routes.device).expand_as(routes))
+        self.reset_state()
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        # Older checkpoints have identity routing.
+        key = prefix + "input_routes"
+        if key not in state_dict:
+            state_dict[key] = torch.arange(self.n_input, device=self.input_routes.device).repeat(self.n_locations, 1)
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+        self._routing_active = not torch.equal(self.input_routes, torch.arange(self.n_input, device=self.input_routes.device).expand_as(self.input_routes))
 
     @property
     def n_physical_synapses(self) -> int:
@@ -280,8 +315,17 @@ class LocalDiehlAndCookSJ(nn.Module):
         trace_decay = math.exp(-self.dt / self.tau_trace)
         self.pre_trace.mul_(trace_decay).add_(x_spike)
         self.post_trace.mul_(trace_decay).add_(exc_spike)
-        depression = torch.einsum("bi,bj->bij", self.post_trace, x_spike)
-        potentiation = torch.einsum("bi,bj->bij", exc_spike, self.pre_trace)
+        if self._routing_active:
+            # Route both spikes and traces identically; weights stay physical.
+            routed_x = x_spike[:, self.input_routes]
+            routed_trace = self.pre_trace[:, self.input_routes]
+            post = self.post_trace.reshape(-1, self.n_locations, self.n_filters)
+            spikes = exc_spike.reshape_as(post)
+            depression = torch.einsum("blf,bli->blfi", post, routed_x).flatten(1, 2)
+            potentiation = torch.einsum("blf,bli->blfi", spikes, routed_trace).flatten(1, 2)
+        else:
+            depression = torch.einsum("bi,bj->bij", self.post_trace, x_spike)
+            potentiation = torch.einsum("bi,bj->bij", exc_spike, self.pre_trace)
         dw = (-self.nu_pre * depression + self.nu_post * potentiation).mean(dim=0)
         active = self.connection_mask & ~self.failed_synapses
         mask = active.to(dw.dtype)
@@ -305,7 +349,13 @@ class LocalDiehlAndCookSJ(nn.Module):
             x_spike.shape[0], self.n_locations, self.n_filters
         )
         inhibition = grouped_inh.sum(dim=2, keepdim=True) - grouped_inh
-        exc_current = self.input_exc(x_spike) - self.local_inh_strength * inhibition.flatten(1)
+        if self._routing_active:
+            routed_x = x_spike[:, self.input_routes]
+            weights = self.input_exc.weight.reshape(self.n_locations, self.n_filters, self.n_input)
+            input_current = torch.einsum("bli,lfi->blf", routed_x, weights).flatten(1)
+        else:
+            input_current = self.input_exc(x_spike)
+        exc_current = input_current - self.local_inh_strength * inhibition.flatten(1)
         inh_current = self.exc_strength * self.prev_exc
         exc_spike = self.exc_neurons(exc_current)
         inh_spike = self.inh_neurons(inh_current)

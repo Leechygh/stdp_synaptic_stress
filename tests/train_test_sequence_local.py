@@ -3,7 +3,8 @@
 The same model, learned weights, adaptive thresholds, and synaptic update
 counters persist across stages. Each stage builds a new ten-class soft 2-gram
 readout from that dataset's own (possibly remapped) training split. Remapping
-uses one fixed input permutation for training, assignment, and test samples.
+swaps complete receptive-field groups, then permutes pixels inside each assigned
+field. Fixed network routing is shared by training, assignment and testing.
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ import numpy as np
 import torch
 
 from network.local_spikingjelly_diehl_cook import LocalDiehlAndCookSJ
-from remapping.remap import RemappedDataset, normalize_values, remap_inputs
+from remapping.remap import remap_local_fields
 from tests import train_test_stress_local as core
 
 
@@ -120,7 +121,7 @@ def main():
     experiment_dir = args.output_dir
     with (experiment_dir / "config.json").open("w", encoding="utf-8") as file:
         json.dump({**vars(args), "data_dir": str(args.data_dir),
-                   "output_dir": str(experiment_dir), "dataset_order": DATASETS},
+                   "output_dir": str(experiment_dir), "dataset_order": DATASETS, "remapping_scope": "field_groups_then_local_pixels"},
                   file, indent=2)
     network = LocalDiehlAndCookSJ(
         input_shape=(args.crop_size, args.crop_size), kernel_size=args.kernel_size,
@@ -139,27 +140,30 @@ def main():
         stage_dir.mkdir()
         args.output_dir = stage_dir  # Reuse training snapshots in this stage directory.
         train_set, test_set, class_names = core.make_datasets(args)
-        mapping = np.arange(network.n_input, dtype=np.int64)
-        reference = np.zeros(network.n_input, dtype=np.float64)
-        if stage > 1:
-            reference = pixel_stress(network)
-            if args.remap_method != "no_remap":
-                if args.remap_method == "spread_stress" and not reference.any():
-                    raise ValueError("No significant updates so far; spread_stress has no stress map to use")
-                remapped = remap_inputs(
-                    train_set, mode=args.remap_method,
-                    stress_values=normalize_values(reference) if args.remap_method == "spread_stress" else None,
-                    n_samples=min(args.activity_samples, len(train_set)),
-                    seed=args.seed + stage, input_size=args.crop_size,
-                )
-                mapping = remapped.mapping.numpy()
-                train_set = remapped
-                test_set = RemappedDataset(test_set, mapping, args.remap_method,
-                                           input_size=args.crop_size)
-                if remapped.pixel_activity is not None:
-                    np.save(stage_dir / "unremapped_input_activity.npy", remapped.pixel_activity)
-        np.save(stage_dir / "input_permutation.npy", mapping)
-        np.save(stage_dir / "reference_pixel_stress.npy", reference)
+        # Rows index physical location groups; columns index their input slots.
+        field_pixels = np.stack([
+            np.flatnonzero(physical[location * network.n_filters])
+            for location in range(network.n_locations)
+        ])
+        counts = network.significant_update_counts.detach().cpu().numpy()
+        field_wear = np.stack([
+            counts[location * network.n_filters:(location + 1) * network.n_filters,
+                   field_pixels[location]].mean(axis=0)
+            for location in range(network.n_locations)
+        ])
+        # First stage stays identical across strategies; later mappings are
+        # absolute source-image routes, not compositions of earlier routes.
+        mode = "no_remap" if stage == 1 else args.remap_method
+        routing = remap_local_fields(
+            train_set, field_pixels, field_wear, mode=mode,
+            n_samples=min(args.activity_samples, len(train_set)),
+            seed=args.seed + stage, input_size=args.crop_size,
+        )
+        network.set_input_routes(routing["input_routes"])
+        for name, values in routing.items():
+            np.save(stage_dir / f"{name}.npy", values)
+        np.save(stage_dir / "physical_field_pixels.npy", field_pixels)
+        np.save(stage_dir / "reference_pixel_stress.npy", pixel_stress(network))
         start_counts = network.significant_update_counts.detach().cpu().numpy().copy()
         start_failed = network.failed_synapses.detach().cpu().numpy().copy()
         train_loader = core.loader(train_set, args.train_limit, True, args.num_workers)

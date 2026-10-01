@@ -406,3 +406,75 @@ def remap_inputs(
     raise ValueError(
         f"Unknown mode '{mode}'. Use 'random' or 'spread_stress'."
     )
+
+
+def create_local_field_mapping(pixel_activity, stress_values, field_pixels,
+                               mode="spread_stress", seed=42):
+    """Assign complete source fields, then permute pixels within each field.
+
+    field_pixels: [locations, kernel_size**2], original image indices in
+    physical-slot order. stress_values: [locations, kernel_size**2], mean
+    cumulative wear across the competing filters at each physical input slot.
+    Returns destination-group -> source-location and destination-slot ->
+    source-image-pixel maps. Overlapping source fields remain independent.
+    """
+    pixels = np.asarray(field_pixels, dtype=np.int64)
+    activity = np.asarray(pixel_activity, dtype=np.float64).reshape(-1)
+    stress = np.asarray(stress_values, dtype=np.float64)
+    if pixels.ndim != 2 or pixels.shape != stress.shape or pixels.size == 0:
+        raise ValueError("field_pixels and stress_values must have equal nonempty [L,K] shapes")
+    if np.any(pixels < 0) or np.any(pixels >= activity.size):
+        raise ValueError("Invalid field pixel indices")
+    if not np.isfinite(activity).all() or not np.isfinite(stress).all() or np.any(stress < 0):
+        raise ValueError("Activity/wear must be finite, and wear nonnegative")
+    if any(np.unique(row).size != pixels.shape[1] for row in pixels):
+        raise ValueError("Pixels within a source field must be unique")
+    n_fields, n_pixels = pixels.shape
+    source_activity = activity[pixels]
+    field_activity = source_activity.mean(axis=1)
+    field_stress = stress.mean(axis=1)
+    field_assignment = np.arange(n_fields, dtype=np.int64)
+    rng = np.random.default_rng(seed)
+    if mode == "spread_stress":
+        destinations = np.argsort(field_stress, kind="stable")
+        sources = np.argsort(-field_activity, kind="stable")
+        field_assignment[destinations] = sources
+    elif mode == "random":
+        field_assignment = rng.permutation(n_fields)
+    elif mode != "no_remap":
+        raise ValueError("mode must be no_remap, random or spread_stress")
+    pixel_mapping = np.empty_like(pixels)
+    for destination, source in enumerate(field_assignment):
+        order = np.arange(n_pixels)
+        if mode == "spread_stress":
+            destination_order = np.argsort(stress[destination], kind="stable")
+            source_order = np.argsort(-source_activity[source], kind="stable")
+            order[destination_order] = source_order
+        elif mode == "random":
+            order = rng.permutation(n_pixels)
+        pixel_mapping[destination] = pixels[source, order]
+    return field_assignment, pixel_mapping, field_activity, field_stress
+
+
+def remap_local_fields(dataset, field_pixels, stress_values, *, mode="spread_stress",
+                      n_samples=1000, seed=42, input_size=20):
+    """Estimate activity using training images only, and build local routing.
+
+    The dataset itself stays unchanged: apply the returned routes in the SNN,
+    after Poisson encoding, so an overlapping image pixel shares its spike train.
+    """
+    activity = estimate_pixel_activity(dataset, n_samples, seed, input_size)
+    assignment, pixels, field_activity, field_stress = create_local_field_mapping(
+        activity, stress_values, field_pixels, mode, seed)
+    routes = np.tile(np.arange(input_size * input_size), (len(assignment), 1))
+    for destination, slots in enumerate(np.asarray(field_pixels)):
+        routes[destination, slots] = pixels[destination]
+    return {
+        "input_routes": routes,
+        "field_assignment": assignment,
+        "field_pixel_mapping": pixels,
+        "source_field_activity": field_activity,
+        "physical_field_stress": field_stress,
+        "physical_pixel_stress": np.asarray(stress_values),
+        "unremapped_input_activity": activity,
+    }
