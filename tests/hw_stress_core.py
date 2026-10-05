@@ -53,7 +53,7 @@ def make_datasets(args: argparse.Namespace):
     common = dict(root=args.data_dir, download=True, transform=transform)
     if args.dataset == "mnist":
         train = datasets.MNIST(train=True, **common)
-        test = datasets.MNIST(train=False, **common)
+        test = None if getattr(args, "train_only", False) else datasets.MNIST(train=False, **common)
         class_names = [str(i) for i in range(10)]
     elif args.dataset == "kmnist":
         train = datasets.KMNIST(train=True, **common)
@@ -329,5 +329,4 @@ def plot_confusion(confusion, accuracy, class_names, path, method="2-gram"):
     fig.tight_layout()
     fig.savefig(path, dpi=200, bbox_inches="tight")
     plt.close(fig)
-
 

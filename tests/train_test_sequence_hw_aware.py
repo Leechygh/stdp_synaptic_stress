@@ -29,6 +29,8 @@ def parse_args(argv=None):
     p.add_argument("--epochs", "--rounds", type=int, default=10,
                    help="Total train/assign/test cycles, one fresh training subset per cycle")
     p.add_argument("--train-limit", type=int, default=5000)
+    p.add_argument("--train-only", action="store_true",
+                   help="Save training, weights and stress diagnostics without assignment or evaluation")
     p.add_argument("--assign-limit", type=int, default=5000)
     p.add_argument("--test-limit", type=int, default=5000)
     p.add_argument("--crop-size", type=int, default=20)
@@ -188,8 +190,10 @@ def main(argv=None):
     (root / "config.json").write_text(json.dumps(config, indent=2))
     train, test, class_names = core.make_datasets(args)
     # Reject impossible sizes before doing any training.
-    for targets, size in ((train.targets, args.train_limit), (train.targets, args.assign_limit),
-                          (test.targets, args.test_limit)):
+    requested_subsets = [(train.targets, args.train_limit)]
+    if not args.train_only:
+        requested_subsets.extend(((train.targets, args.assign_limit), (test.targets, args.test_limit)))
+    for targets, size in requested_subsets:
         balanced_indices(targets, size, np.random.default_rng(args.seed))
     network = LocalDiehlAndCookConductanceSJ(
         input_shape=(args.crop_size, args.crop_size), kernel_size=args.kernel_size,
@@ -214,9 +218,12 @@ def main(argv=None):
         streams = [np.random.default_rng(np.random.SeedSequence([args.seed, epoch, stream]))
                    for stream in range(3)]
         train_ids = balanced_indices(train.targets, args.train_limit, streams[0])
-        assign_ids = balanced_indices(train.targets, args.assign_limit, streams[1])
-        test_ids = balanced_indices(test.targets, args.test_limit, streams[2])
-        for name, ids in (("train", train_ids), ("assign", assign_ids), ("test", test_ids)):
+        sampled_splits = [("train", train_ids)]
+        if not args.train_only:
+            assign_ids = balanced_indices(train.targets, args.assign_limit, streams[1])
+            test_ids = balanced_indices(test.targets, args.test_limit, streams[2])
+            sampled_splits.extend((("assign", assign_ids), ("test", test_ids)))
+        for name, ids in sampled_splits:
             np.save(stage / f"{name}_indices.npy", ids)
         # First epoch identity for matched initialization across remapping strategies.
         routing = local_routing(network, train, train_ids,
@@ -225,16 +232,21 @@ def main(argv=None):
         network.set_input_routes(routing["input_routes"])
         for name, array in routing.items():
             np.save(stage / f"{name}.npy", array)
-        loaders = [subset_loader(ds, ids, args.num_workers)
-                   for ds, ids in ((train, train_ids), (train, assign_ids), (test, test_ids))]
+        loaders = [subset_loader(train, train_ids, args.num_workers)]
+        if not args.train_only:
+            loaders.extend((subset_loader(train, assign_ids, args.num_workers),
+                            subset_loader(test, test_ids, args.num_workers)))
         start_counts = network.significant_update_counts.cpu().numpy().copy()
         start_failed = network.failed_synapses.cpu().numpy().copy()
         start_abs = float(network.cumulative_absolute_changes.sum())
         args.output_dir, args.epochs = stage, 1
         # Isolate training Poisson streams from previous assignment/test sizes and retries.
         core.seed_everything(args.seed + epoch * 3)
-        print(f"Epoch {epoch}/{total_epochs}, balanced train/assign/test "
-              f"{len(train_ids)}/{len(assign_ids)}/{len(test_ids)}")
+        if args.train_only:
+            print(f"Epoch {epoch}/{total_epochs}, balanced training subset {len(train_ids)} (training only)")
+        else:
+            print(f"Epoch {epoch}/{total_epochs}, balanced train/assign/test "
+                  f"{len(train_ids)}/{len(assign_ids)}/{len(test_ids)}")
         train_start = time.perf_counter()
         history = core.train_unsupervised(network, loaders[0], args, device)
         training_seconds = time.perf_counter() - train_start
@@ -247,6 +259,44 @@ def main(argv=None):
                             ("failed_synapses", failed), ("connection_mask", physical)):
             np.save(stage / f"{name}.npy", array)
         np.save(stage / "cumulative_absolute_changes.npy", network.cumulative_absolute_changes.cpu().numpy())
+        if args.train_only:
+            row = {**history[0], "stage": epoch, "dataset": "mnist", "train_only": True,
+                   "accuracy": None, "evaluation_performed": False,
+                   "failure_mode": args.failure_mode,
+                   "significant_update_threshold": args.significant_update_threshold,
+                   "failure_after_updates": args.failure_after_updates,
+                   "incremental_significant_updates": int(incremental[physical].sum()),
+                   "incremental_mean_per_synapse": float(incremental[physical].mean()),
+                   "cumulative_mean_per_synapse": float(end_counts[physical].mean()),
+                   "failed_fraction": float(failed[physical].mean()),
+                   "cumulative_absolute_weight_change": float(network.cumulative_absolute_changes.sum()),
+                   "training_seconds": training_seconds,
+                   "n_physical_plastic_synapses": network.n_physical_synapses,
+                   "w_min": args.w_min, "w_max": 1.0}
+            stage_config = {**config, "epoch": epoch, "output_dir": str(stage)}
+            (stage / "config.json").write_text(json.dumps(stage_config, indent=2))
+            (stage / "metrics.json").write_text(json.dumps(row, indent=2))
+            core.save_csv(history, stage / "training_history.csv")
+            np.save(stage / "weights.npy", network.input_exc.weight.detach().cpu().numpy())
+            torch.save({"model_state_dict": network.state_dict(), "epoch": epoch,
+                        "stage": epoch, "dataset": "mnist", "args": stage_config,
+                        "training_metrics": row}, stage / "local_diehl_cook_conductance.pth")
+            summary.append(row)
+            (root / "summary.json").write_text(json.dumps(summary, indent=2))
+            core.save_csv(summary, root / "summary.csv")
+            save_histogram(stage, incremental, end_counts, physical)
+            core.plot_local_maps(network, network.input_exc.weight, stage / "local_weight_heatmaps.png",
+                                 "Conductance G/G_high", args.max_plotted_neurons, "hot")
+            core.plot_local_maps(network, network.significant_update_counts,
+                                 stage / "cumulative_stress_heatmaps.png", "Cumulative significant updates",
+                                 args.max_plotted_neurons, "magma")
+            core.plot_local_maps(network, torch.as_tensor(incremental),
+                                 stage / "incremental_stress_heatmaps.png", "Significant updates this epoch",
+                                 args.max_plotted_neurons, "magma")
+            print(f"Significant updates {row['incremental_significant_updates']:,}; "
+                  f"mean per synapse {row['cumulative_mean_per_synapse']:.3f}; "
+                  f"max {row['max_updates_per_synapse']}; failures {row['cumulative_failed_synapses']:,}")
+            continue
         original_theta = network.exc_neurons.theta.detach().clone()
         theta_stats = {"scale": args.theta_scale, "original_min": float(original_theta.min()),
                        "original_mean": float(original_theta.mean()), "original_max": float(original_theta.max()),
