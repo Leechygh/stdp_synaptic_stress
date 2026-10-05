@@ -1,0 +1,339 @@
+"""MNIST-only hardware-aware STDP failure campaigns with balanced random epochs.
+
+Weights, adaptation, physical wear and stuck faults persist across epochs.
+Transient spike state resets after every image. Each epoch rebuilds its readout.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import time
+from pathlib import Path
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import torch
+from torch.utils.data import DataLoader, Subset
+
+from network.local_DC_hw_aware import LocalDiehlAndCookConductanceSJ
+from tests import hw_stress_core as core
+
+
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--data-dir", type=Path, default=Path("datasets"))
+    p.add_argument("--output-dir", type=Path)
+    p.add_argument("--epochs", "--rounds", type=int, default=10,
+                   help="Total train/assign/test cycles, one fresh training subset per cycle")
+    p.add_argument("--train-limit", type=int, default=5000)
+    p.add_argument("--assign-limit", type=int, default=5000)
+    p.add_argument("--test-limit", type=int, default=5000)
+    p.add_argument("--crop-size", type=int, default=20)
+    p.add_argument("--kernel-size", type=int, default=12)
+    p.add_argument("--stride", type=int, default=4)
+    p.add_argument("--n-filters", type=int, default=25)
+    p.add_argument("--time-steps", type=int, default=250)
+    p.add_argument("--max-rate-hz", type=float, default=60.0)
+    p.add_argument("--w-min", type=float, default=0.01)
+    p.add_argument("--nu-pre", type=float, default=1e-4)
+    p.add_argument("--nu-post", type=float, default=1e-2)
+    p.add_argument("--theta-plus", type=float, default=0.05)
+    p.add_argument("--tau", type=float, default=100.0)
+    p.add_argument("--tau-theta", type=float, default=1e7)
+    p.add_argument("--tau-trace", type=float, default=20.0)
+    p.add_argument("--exc-threshold", type=float, default=-52.0)
+    p.add_argument("--inh-threshold", type=float, default=-40.0)
+    p.add_argument("--exc", type=float, default=22.5)
+    p.add_argument("--local-inhibition", type=float, default=17.5)
+    p.add_argument("--theta-scale", type=float, default=0.25)
+    p.add_argument("--max-retries", type=int, default=2)
+    p.add_argument("--significant-update-threshold", type=float, default=0.01)
+    p.add_argument("--failure-mode", choices=("none", "lrs", "hrs"), default="lrs")
+    p.add_argument("--failure-after-updates", type=int, default=1000)
+    p.add_argument("--remap-method", choices=("no_remap", "random", "spread_stress"), default="no_remap")
+    p.add_argument("--stress-save-every", type=int, default=0)
+    p.add_argument("--max-plotted-neurons", type=int, default=400)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--num-workers", type=int, default=0)
+    p.add_argument("--threads", type=int, default=2)
+    p.add_argument("--device", choices=("cpu", "cuda", "auto"), default="cpu")
+    args = p.parse_args(argv)
+    for name in ("epochs", "crop_size", "kernel_size", "stride", "n_filters", "time_steps",
+                 "failure_after_updates", "max_plotted_neurons", "threads"):
+        if getattr(args, name) <= 0:
+            p.error(f"--{name.replace('_', '-')} must be positive")
+    for name in ("train_limit", "assign_limit", "test_limit"):
+        value = getattr(args, name)
+        if value <= 0 or value % 10:
+            p.error(f"--{name.replace('_', '-')} must be positive and divisible by 10 for exact balance")
+    for name in ("tau", "tau_theta", "tau_trace", "significant_update_threshold", "max_rate_hz"):
+        if not math.isfinite(getattr(args, name)) or getattr(args, name) <= 0:
+            p.error(f"--{name.replace('_', '-')} must be finite and positive")
+    for name in ("theta_scale", "nu_pre", "nu_post", "theta_plus", "local_inhibition", "exc"):
+        if not math.isfinite(getattr(args, name)) or getattr(args, name) < 0:
+            p.error(f"--{name.replace('_', '-')} must be finite and nonnegative")
+    if args.crop_size > 28 or args.kernel_size > args.crop_size:
+        p.error("Require kernel-size <= crop-size <= 28")
+    if args.max_retries < 0 or args.num_workers < 0 or args.stress_save_every < 0 or args.seed < 0:
+        p.error("Retries, workers, save interval and seed must be nonnegative")
+    if not 0 <= args.w_min <= 1 or not math.isfinite(args.w_min):
+        p.error("--w-min must lie in [0,1]")
+    args.dataset = "mnist"
+    if args.output_dir is None:
+        args.output_dir = Path("results/hw_failure") / args.failure_mode / args.remap_method
+    if args.output_dir.exists() and any(args.output_dir.iterdir()):
+        p.error(f"Output directory must be empty: {args.output_dir}")
+    return args
+
+
+def balanced_indices(targets, size, rng):
+    """Uniform draw without replacement within each class, then random order."""
+    targets = np.asarray(targets)
+    if size <= 0 or size % 10:
+        raise ValueError("Balanced subset size must be positive and divisible by 10")
+    per_class = size // 10
+    selected = []
+    for label in range(10):
+        candidates = np.flatnonzero(targets == label)
+        if per_class > len(candidates):
+            raise ValueError(f"Class {label} has {len(candidates)} examples, need {per_class}")
+        selected.extend(rng.choice(candidates, per_class, replace=False).tolist())
+    return rng.permutation(np.asarray(selected, dtype=np.int64))
+
+
+def subset_loader(dataset, indices, workers):
+    # Indices already have a reproducible random order, no shared RNG with Poisson.
+    return DataLoader(Subset(dataset, indices.tolist()), batch_size=1, shuffle=False,
+                      num_workers=workers, generator=torch.Generator().manual_seed(0))
+
+
+def local_routing(network, dataset, indices, mode, seed):
+    """Swap whole location groups, then permute the slots inside each field.
+
+    Wear is always indexed by original physical synapses. Overlapping fields
+    have independent routing. Active source locations go to least-worn groups.
+    """
+    physical = network.connected_input_indices.cpu().numpy()
+    fields = physical[::network.n_filters]
+    rng = np.random.default_rng(seed)
+    activity = np.zeros(network.n_input, dtype=np.float64)
+    if mode == "spread_stress":
+        for index in indices:
+            activity += dataset[int(index)][0].numpy().reshape(-1)
+        activity /= len(indices)
+    counts = network.significant_update_counts.cpu().numpy()
+    field_wear = np.stack([
+        counts[i * network.n_filters:(i+1) * network.n_filters, pixels].mean(axis=0)
+        for i, pixels in enumerate(fields)
+    ])
+    assignment = np.arange(network.n_locations)
+    if mode == "random":
+        assignment = rng.permutation(network.n_locations)
+    elif mode == "spread_stress":
+        dest = np.argsort(field_wear.mean(axis=1), kind="stable")
+        sources = np.argsort(-activity[fields].mean(axis=1), kind="stable")
+        assignment[dest] = sources
+    routes = fields[assignment].copy()
+    for location in range(network.n_locations):
+        if mode == "random":
+            routes[location] = rng.permutation(routes[location])
+        elif mode == "spread_stress":
+            least_worn = np.argsort(field_wear[location], kind="stable")
+            most_active = np.argsort(-activity[routes[location]], kind="stable")
+            routes[location, least_worn] = routes[location, most_active].copy()
+    return {"input_routes": routes, "field_assignment": assignment,
+            "estimated_input_activity": activity, "reference_field_wear": field_wear,
+            "physical_field_pixels": fields}
+
+
+def save_histogram(directory, incremental, cumulative, physical):
+    fig, axes = plt.subplots(1, 2, figsize=(12, 4.5), constrained_layout=True)
+    for ax, values, title in zip(axes, (incremental[physical], cumulative[physical]),
+                                 ("Updates this epoch", "Cumulative updates")):
+        ax.hist(values, bins=50, color="#315a9e")
+        ax.set(title=title, xlabel="Significant updates per physical synapse", ylabel="Synapses")
+    fig.savefig(directory / "significant_update_histogram.png", dpi=180)
+    plt.close(fig)
+
+
+def save_summary(directory, rows):
+    (directory / "summary.json").write_text(json.dumps(rows, indent=2))
+    core.save_csv(rows, directory / "summary.csv")
+    fig, axes = plt.subplots(2, 1, figsize=(8, 7), sharex=True, constrained_layout=True)
+    x = [r["epoch"] for r in rows]
+    axes[0].plot(x, [r["accuracy"] * 100 for r in rows], "o-")
+    axes[0].set(ylabel="Soft 2-gram accuracy (%)", ylim=(0, 100))
+    axes[1].plot(x, [r["failed_fraction"] * 100 for r in rows], "o-", color="firebrick")
+    axes[1].set(ylabel="Failed physical synapses (%)", xlabel="Epoch", ylim=(0, 100))
+    fig.savefig(directory / "accuracy_and_failures.png", dpi=180)
+    plt.close(fig)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    torch.set_num_threads(args.threads)
+    core.seed_everything(args.seed)
+    device = core.choose_device(args.device)
+    root = args.output_dir
+    root.mkdir(parents=True, exist_ok=True)
+    config = {**vars(args), "data_dir": str(args.data_dir), "output_dir": str(root),
+              "model": "LocalDiehlAndCookConductanceSJ", "w_max": 1.0,
+              "sampling": "fresh independent exactly balanced draws without replacement within each subset",
+              "train_assignment_overlap": "allowed", "adaptation_persists_across_epochs": True,
+              "stress_definition": "effective soft-bounded absolute delta weight >= threshold per simulation step, before fault jump",
+              "fault_jump_counted_as_stress": False}
+    (root / "config.json").write_text(json.dumps(config, indent=2))
+    train, test, class_names = core.make_datasets(args)
+    # Reject impossible sizes before doing any training.
+    for targets, size in ((train.targets, args.train_limit), (train.targets, args.assign_limit),
+                          (test.targets, args.test_limit)):
+        balanced_indices(targets, size, np.random.default_rng(args.seed))
+    network = LocalDiehlAndCookConductanceSJ(
+        input_shape=(args.crop_size, args.crop_size), kernel_size=args.kernel_size,
+        stride=args.stride, n_filters=args.n_filters, local_inh=args.local_inhibition,
+        exc=args.exc, nu=(args.nu_pre, args.nu_post), w_min=args.w_min,
+        theta_plus=args.theta_plus, tau=args.tau, tau_theta=args.tau_theta,
+        tau_trace=args.tau_trace, exc_threshold=args.exc_threshold, inh_threshold=args.inh_threshold,
+        significant_update_threshold=args.significant_update_threshold,
+        failure_mode=args.failure_mode, failure_after_updates=args.failure_after_updates,
+    ).to(device)
+    physical = network.connection_mask.cpu().numpy()
+    summary = []
+    total_epochs = args.epochs
+    print(f"Device {device}, threads {args.threads}, {network.n_neurons} neurons, "
+          f"{network.n_physical_synapses:,} physical synapses. "
+          f"Failures {args.failure_mode} after {args.failure_after_updates} significant updates.")
+    for epoch in range(1, total_epochs + 1):
+        stage = root / f"{epoch:02d}_mnist"
+        stage.mkdir()
+        start_time = time.perf_counter()
+        # Independent named streams ensure changing assignment sizes cannot alter training draws.
+        streams = [np.random.default_rng(np.random.SeedSequence([args.seed, epoch, stream]))
+                   for stream in range(3)]
+        train_ids = balanced_indices(train.targets, args.train_limit, streams[0])
+        assign_ids = balanced_indices(train.targets, args.assign_limit, streams[1])
+        test_ids = balanced_indices(test.targets, args.test_limit, streams[2])
+        for name, ids in (("train", train_ids), ("assign", assign_ids), ("test", test_ids)):
+            np.save(stage / f"{name}_indices.npy", ids)
+        # First epoch identity for matched initialization across remapping strategies.
+        routing = local_routing(network, train, train_ids,
+                                "no_remap" if epoch == 1 else args.remap_method,
+                                args.seed + epoch)
+        network.set_input_routes(routing["input_routes"])
+        for name, array in routing.items():
+            np.save(stage / f"{name}.npy", array)
+        loaders = [subset_loader(ds, ids, args.num_workers)
+                   for ds, ids in ((train, train_ids), (train, assign_ids), (test, test_ids))]
+        start_counts = network.significant_update_counts.cpu().numpy().copy()
+        start_failed = network.failed_synapses.cpu().numpy().copy()
+        start_abs = float(network.cumulative_absolute_changes.sum())
+        args.output_dir, args.epochs = stage, 1
+        # Isolate training Poisson streams from previous assignment/test sizes and retries.
+        core.seed_everything(args.seed + epoch * 3)
+        print(f"Epoch {epoch}/{total_epochs}, balanced train/assign/test "
+              f"{len(train_ids)}/{len(assign_ids)}/{len(test_ids)}")
+        train_start = time.perf_counter()
+        history = core.train_unsupervised(network, loaders[0], args, device)
+        training_seconds = time.perf_counter() - train_start
+        history[0]["epoch"] = epoch
+        end_counts = network.significant_update_counts.cpu().numpy().copy()
+        failed = network.failed_synapses.cpu().numpy().copy()
+        incremental = end_counts - start_counts
+        for name, array in (("cumulative_significant_updates", end_counts),
+                            ("incremental_significant_updates", incremental),
+                            ("failed_synapses", failed), ("connection_mask", physical)):
+            np.save(stage / f"{name}.npy", array)
+        np.save(stage / "cumulative_absolute_changes.npy", network.cumulative_absolute_changes.cpu().numpy())
+        original_theta = network.exc_neurons.theta.detach().clone()
+        theta_stats = {"scale": args.theta_scale, "original_min": float(original_theta.min()),
+                       "original_mean": float(original_theta.mean()), "original_max": float(original_theta.max()),
+                       "scaled_mean": float(original_theta.mean()) * args.theta_scale}
+        with torch.no_grad():
+            network.exc_neurons.theta.mul_(args.theta_scale)
+        try:
+            core.seed_everything(args.seed + epoch * 3 + 1)
+            pair_labels, neuron_labels, pair_counts, neuron_counts, n_assigned, retry_stats = (
+                core.build_ngram_tables(network, loaders[1], 10, args, device))
+            core.seed_everything(args.seed + epoch * 3 + 2)
+            eval_metrics, matrices = core.evaluate(network, loaders[2], pair_counts, neuron_counts, 10, args, device)
+        finally:
+            with torch.no_grad():
+                network.exc_neurons.theta.copy_(original_theta)
+            network.reset_state()
+        result = eval_metrics["soft_2gram"]
+        row = {"stage": epoch, "epoch": epoch, "round": epoch, "dataset": "mnist",
+               "remap_method": "identity" if epoch == 1 else args.remap_method,
+               "failure_mode": args.failure_mode, "failure_after_updates": args.failure_after_updates,
+               "accuracy": result["accuracy"], "balanced_accuracy": result["balanced_accuracy"],
+               "macro_f1": result["macro_f1"], "correct": result["correct"], "tested": result["tested"],
+               "training_examples": len(train_ids), "assignment_examples": n_assigned,
+               "learned_two_grams": len(pair_labels),
+               "incremental_significant_updates": int(incremental[physical].sum()),
+               "cumulative_significant_updates": int(end_counts[physical].sum()),
+               "incremental_mean_per_synapse": float(incremental[physical].mean()),
+               "cumulative_mean_per_synapse": float(end_counts[physical].mean()),
+               "max_updates_per_synapse": int(end_counts[physical].max()),
+               "new_failed_synapses": int((failed & ~start_failed & physical).sum()),
+               "cumulative_failed_synapses": int(failed[physical].sum()),
+               "failed_fraction": float(failed[physical].mean()),
+               "cumulative_absolute_weight_change": float(network.cumulative_absolute_changes.sum()),
+               "incremental_absolute_weight_change": float(network.cumulative_absolute_changes.sum()) - start_abs,
+               "mean_train_spikes": history[0]["mean_excitatory_spikes"],
+               "mean_train_active_neurons": history[0]["mean_active_neurons"],
+               "mean_test_spikes": result["mean_excitatory_spikes"],
+               "mean_test_active_neurons": result["mean_active_neurons"],
+               "training_seconds": training_seconds, "cycle_seconds": time.perf_counter()-start_time,
+               "theta_scale_for_evaluation": args.theta_scale,
+               "n_physical_plastic_synapses": network.n_physical_synapses,
+               "n_output_neurons": network.n_neurons, "w_min": args.w_min, "w_max": 1.0}
+        weights = network.input_exc.weight.detach().cpu().numpy()[physical]
+        metrics = {**row, "soft_2gram": result, "assignment_retry_stats": retry_stats,
+                   "theta": theta_stats, "class_names": class_names,
+                   "weight_stats": {"min": float(weights.min()), "max": float(weights.max()),
+                                    "mean": float(weights.mean()), "std": float(weights.std())}}
+        serial_pairs = np.asarray([(a, b, label) for (a,b), label in pair_labels.items()], dtype=np.int64).reshape(-1,3)
+        np.save(stage / "two_gram_labels.npy", serial_pairs)
+        np.save(stage / "neuron_fallback_labels.npy", neuron_labels)
+        np.save(stage / "soft_2gram_confusion.npy", matrices["soft_2gram"])
+        np.save(stage / "weights.npy", network.input_exc.weight.detach().cpu().numpy())
+        stage_config = {**config, "epoch": epoch, "output_dir": str(stage)}
+        (stage / "config.json").write_text(json.dumps(stage_config, indent=2))
+        (stage / "metrics.json").write_text(json.dumps(metrics, indent=2))
+        core.save_csv(history, stage / "training_history.csv")
+        checkpoint = {"model_state_dict": network.state_dict(), "stage": epoch, "epoch": epoch,
+                      "dataset": "mnist", "args": stage_config, "class_names": class_names,
+                      "accuracy": result["accuracy"], "evaluation_metrics": eval_metrics,
+                      "evaluation_theta": theta_stats, "two_gram_labels": serial_pairs,
+                      "neuron_fallback_labels": neuron_labels, "pair_counts": pair_counts,
+                      "neuron_counts": neuron_counts}
+        torch.save(checkpoint, stage / "local_diehl_cook_conductance.pth")
+        summary.append(row)
+        save_summary(root, summary)  # Persist each completed epoch before plotting diagnostic panels.
+        save_histogram(stage, incremental, end_counts, physical)
+        core.plot_local_maps(network, network.input_exc.weight, stage / "local_weight_heatmaps.png",
+                             "Conductance G/G_high", args.max_plotted_neurons, "hot")
+        core.plot_local_maps(network, network.significant_update_counts, stage / "cumulative_stress_heatmaps.png",
+                             "Cumulative significant updates", args.max_plotted_neurons, "magma")
+        core.plot_local_maps(network, torch.as_tensor(incremental), stage / "incremental_stress_heatmaps.png",
+                             "Significant updates this epoch", args.max_plotted_neurons, "magma")
+        core.plot_local_maps(network, network.failed_synapses.float(), stage / "failed_synapse_heatmaps.png",
+                             "Failed physical synapses", args.max_plotted_neurons, "Reds")
+        core.plot_aggregate_heatmap(network, network.input_exc.weight, stage / "mean_weight_by_input_pixel.png",
+                                   "Mean physical conductance by physical input slot")
+        core.plot_confusion(matrices["soft_2gram"], result["accuracy"], class_names,
+                            stage / "soft_2gram_confusion.png", "Soft 2-gram")
+        fig, ax = plt.subplots(figsize=(7,4), constrained_layout=True)
+        ax.hist(weights, bins=60, range=(args.w_min, 1.0 if args.w_min < 1 else 1.001))
+        ax.set(xlabel="Physical conductance G/G_high", ylabel="Synapses")
+        fig.savefig(stage / "weight_histogram.png", dpi=180)
+        plt.close(fig)
+        print(f"Accuracy {row['accuracy']:.3%}, failed {row['cumulative_failed_synapses']:,}/"
+              f"{network.n_physical_synapses:,}")
+    print(f"Results saved in {root.resolve()}")
+
+
+if __name__ == "__main__":
+    main()
