@@ -1,7 +1,9 @@
-"""MNIST-only hardware-aware STDP failure campaigns with balanced random epochs.
+"""MNIST-only hardware-aware STDP lifetime campaigns with independent trainings.
 
-Weights, adaptation, physical wear and stuck faults persist across epochs.
-Transient spike state resets after every image. Each epoch rebuilds its readout.
+Every cycle starts from a fresh SNN: healthy weights, adaptation and transient
+state are reinitialized. Only physical wear and permanent stuck faults persist.
+Each cycle trains once and rebuilds its readout before evaluation. Reinitialization
+programming is not included in the STDP wear counters.
 """
 from __future__ import annotations
 
@@ -27,7 +29,7 @@ def parse_args(argv=None):
     p.add_argument("--data-dir", type=Path, default=Path("datasets"))
     p.add_argument("--output-dir", type=Path)
     p.add_argument("--epochs", "--rounds", type=int, default=10,
-                   help="Total train/assign/test cycles, one fresh training subset per cycle")
+                   help="Total independent train/assign/test cycles, with a full SNN reset before each training")
     p.add_argument("--train-limit", type=int, default=5000)
     p.add_argument("--train-only", action="store_true",
                    help="Save training, weights and stress diagnostics without assignment or evaluation")
@@ -154,7 +156,7 @@ def local_routing(network, dataset, indices, mode, seed):
 def save_histogram(directory, incremental, cumulative, physical):
     fig, axes = plt.subplots(1, 2, figsize=(12, 4.5), constrained_layout=True)
     for ax, values, title in zip(axes, (incremental[physical], cumulative[physical]),
-                                 ("Updates this epoch", "Cumulative updates")):
+                                 ("Updates this cycle", "Cumulative updates")):
         ax.hist(values, bins=50, color="#315a9e")
         ax.set(title=title, xlabel="Significant updates per physical synapse", ylabel="Synapses")
     fig.savefig(directory / "significant_update_histogram.png", dpi=180)
@@ -169,9 +171,45 @@ def save_summary(directory, rows):
     axes[0].plot(x, [r["accuracy"] * 100 for r in rows], "o-")
     axes[0].set(ylabel="Soft 2-gram accuracy (%)", ylim=(0, 100))
     axes[1].plot(x, [r["failed_fraction"] * 100 for r in rows], "o-", color="firebrick")
-    axes[1].set(ylabel="Failed physical synapses (%)", xlabel="Epoch", ylim=(0, 100))
+    axes[1].set(ylabel="Failed physical synapses (%)", xlabel="Training life cycle", ylim=(0, 100))
     fig.savefig(directory / "accuracy_and_failures.png", dpi=180)
     plt.close(fig)
+
+
+def fresh_lifecycle_network(args, device, previous=None):
+    """Create a fresh SNN while retaining only the physical device history.
+
+    The same seed gives matched initial healthy weights across cycles and remap
+    methods. Routing is recomputed afterwards from retained physical wear.
+    Reset programming is excluded from the learning-update wear metric.
+    """
+    core.seed_everything(args.seed)
+    network = LocalDiehlAndCookConductanceSJ(
+        input_shape=(args.crop_size, args.crop_size), kernel_size=args.kernel_size,
+        stride=args.stride, n_filters=args.n_filters, local_inh=args.local_inhibition,
+        exc=args.exc, nu=(args.nu_pre, args.nu_post), w_min=args.w_min,
+        theta_plus=args.theta_plus, tau=args.tau, tau_theta=args.tau_theta,
+        tau_trace=args.tau_trace, exc_threshold=args.exc_threshold, inh_threshold=args.inh_threshold,
+        significant_update_threshold=args.significant_update_threshold,
+        failure_mode=args.failure_mode, failure_after_updates=args.failure_after_updates,
+    ).to(device)
+    if previous is not None:
+        with torch.no_grad():
+            if not torch.equal(network.connection_mask, previous.connection_mask):
+                raise ValueError("Physical connectivity must remain unchanged across life cycles")
+            for name in ("significant_update_counts", "cumulative_absolute_changes",
+                         "failed_synapses"):
+                getattr(network, name).copy_(getattr(previous, name))
+            # Failed devices cannot be reprogrammed during the fresh initialization.
+            failed = network.failed_synapses & network.connection_mask
+            if args.failure_mode == "lrs":
+                network.input_exc.weight[failed] = 1.0
+            elif args.failure_mode == "hrs":
+                network.input_exc.weight[failed] = args.w_min
+            elif bool(failed.any()):
+                raise ValueError("Retained faults require an LRS or HRS failure mode")
+    network.reset_state()
+    return network
 
 
 def main(argv=None):
@@ -184,7 +222,13 @@ def main(argv=None):
     config = {**vars(args), "data_dir": str(args.data_dir), "output_dir": str(root),
               "model": "LocalDiehlAndCookConductanceSJ", "w_max": 1.0,
               "sampling": "fresh independent exactly balanced draws without replacement within each subset",
-              "train_assignment_overlap": "allowed", "adaptation_persists_across_epochs": True,
+              "train_assignment_overlap": "allowed", "adaptation_persists_across_epochs": False,
+              "experiment": "independent_training_life_cycles",
+              "full_snn_reset_between_cycles": True,
+              "initialization_seed_each_cycle": args.seed,
+              "healthy_weights_reinitialized_each_cycle": True,
+              "physical_wear_and_faults_persist": True,
+              "reset_programming_counted_as_stress": False,
               "stress_definition": "effective soft-bounded absolute delta weight >= threshold per simulation step, before fault jump",
               "fault_jump_counted_as_stress": False}
     (root / "config.json").write_text(json.dumps(config, indent=2))
@@ -195,15 +239,7 @@ def main(argv=None):
         requested_subsets.extend(((train.targets, args.assign_limit), (test.targets, args.test_limit)))
     for targets, size in requested_subsets:
         balanced_indices(targets, size, np.random.default_rng(args.seed))
-    network = LocalDiehlAndCookConductanceSJ(
-        input_shape=(args.crop_size, args.crop_size), kernel_size=args.kernel_size,
-        stride=args.stride, n_filters=args.n_filters, local_inh=args.local_inhibition,
-        exc=args.exc, nu=(args.nu_pre, args.nu_post), w_min=args.w_min,
-        theta_plus=args.theta_plus, tau=args.tau, tau_theta=args.tau_theta,
-        tau_trace=args.tau_trace, exc_threshold=args.exc_threshold, inh_threshold=args.inh_threshold,
-        significant_update_threshold=args.significant_update_threshold,
-        failure_mode=args.failure_mode, failure_after_updates=args.failure_after_updates,
-    ).to(device)
+    network = fresh_lifecycle_network(args, device)
     physical = network.connection_mask.cpu().numpy()
     summary = []
     total_epochs = args.epochs
@@ -214,6 +250,21 @@ def main(argv=None):
         stage = root / f"{epoch:02d}_mnist"
         stage.mkdir()
         start_time = time.perf_counter()
+        if epoch > 1:
+            network = fresh_lifecycle_network(args, device, previous=network)
+        # Log the actual pre-training state separately from the end-of-cycle state.
+        initial_weights = network.input_exc.weight.detach()[network.connection_mask]
+        cycle_initialization = {
+            "cycle": epoch, "seed": args.seed, "full_snn_reset": True,
+            "initial_theta_mean": float(network.exc_neurons.theta.mean()),
+            "initial_theta_max": float(network.exc_neurons.theta.max()),
+            "initial_weight_mean": float(initial_weights.mean()),
+            "initial_weight_std": float(initial_weights.std()),
+            "retained_significant_updates": int(network.significant_update_counts.sum()),
+            "retained_failed_synapses": int(network.failed_synapses[network.connection_mask].sum()),
+            "reset_programming_counted_as_stress": False,
+        }
+        (stage / "cycle_initialization.json").write_text(json.dumps(cycle_initialization, indent=2))
         # Independent named streams ensure changing assignment sizes cannot alter training draws.
         streams = [np.random.default_rng(np.random.SeedSequence([args.seed, epoch, stream]))
                    for stream in range(3)]
@@ -243,9 +294,9 @@ def main(argv=None):
         # Isolate training Poisson streams from previous assignment/test sizes and retries.
         core.seed_everything(args.seed + epoch * 3)
         if args.train_only:
-            print(f"Epoch {epoch}/{total_epochs}, balanced training subset {len(train_ids)} (training only)")
+            print(f"Life cycle {epoch}/{total_epochs}, balanced training subset {len(train_ids)} (training only)")
         else:
-            print(f"Epoch {epoch}/{total_epochs}, balanced train/assign/test "
+            print(f"Life cycle {epoch}/{total_epochs}, balanced train/assign/test "
                   f"{len(train_ids)}/{len(assign_ids)}/{len(test_ids)}")
         train_start = time.perf_counter()
         history = core.train_unsupervised(network, loaders[0], args, device)
@@ -291,7 +342,7 @@ def main(argv=None):
                                  stage / "cumulative_stress_heatmaps.png", "Cumulative significant updates",
                                  args.max_plotted_neurons, "magma")
             core.plot_local_maps(network, torch.as_tensor(incremental),
-                                 stage / "incremental_stress_heatmaps.png", "Significant updates this epoch",
+                                 stage / "incremental_stress_heatmaps.png", "Significant updates this cycle",
                                  args.max_plotted_neurons, "magma")
             print(f"Significant updates {row['incremental_significant_updates']:,}; "
                   f"mean per synapse {row['cumulative_mean_per_synapse']:.3f}; "
@@ -368,7 +419,7 @@ def main(argv=None):
         core.plot_local_maps(network, network.significant_update_counts, stage / "cumulative_stress_heatmaps.png",
                              "Cumulative significant updates", args.max_plotted_neurons, "magma")
         core.plot_local_maps(network, torch.as_tensor(incremental), stage / "incremental_stress_heatmaps.png",
-                             "Significant updates this epoch", args.max_plotted_neurons, "magma")
+                             "Significant updates this cycle", args.max_plotted_neurons, "magma")
         core.plot_local_maps(network, network.failed_synapses.float(), stage / "failed_synapse_heatmaps.png",
                              "Failed physical synapses", args.max_plotted_neurons, "Reds")
         core.plot_aggregate_heatmap(network, network.input_exc.weight, stage / "mean_weight_by_input_pixel.png",

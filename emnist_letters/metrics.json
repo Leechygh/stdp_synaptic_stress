@@ -1,0 +1,47 @@
+{
+  "dataset": "emnist_letters",
+  "accuracy": 0.4445,
+  "correct": 3556,
+  "tested": 8000,
+  "primary_evaluation": "soft_2gram",
+  "n_locations": 9,
+  "n_filters_per_location": 25,
+  "n_output_neurons": 225,
+  "n_physical_plastic_synapses": 32400,
+  "stress_definition": "absolute effective weight change >= threshold per simulation step",
+  "significant_update_threshold": 0.01,
+  "cumulative_significant_updates": 5091389,
+  "emnist_letters_subset": "A-J",
+  "tau": 100.0,
+  "tau_theta": 10000000.0,
+  "learned_two_grams": 29944,
+  "assignment_examples": 48000,
+  "assignment_retry_stats": {
+    "retried_samples": 19013,
+    "total_retries": 36394,
+    "silent_after_retries": 16558
+  },
+  "max_retries": 2,
+  "theta": {
+    "scale": 1.0,
+    "original_min": 26.188669204711914,
+    "original_mean": 33.55998229980469,
+    "original_max": 46.743221282958984,
+    "scaled_min": 26.188669204711914,
+    "scaled_mean": 33.55998229980469,
+    "scaled_max": 46.743221282958984,
+    "effective_threshold_mean": -18.440017700195312
+  },
+  "soft_2gram": {
+    "accuracy": 0.4445,
+    "balanced_accuracy": 0.4445,
+    "macro_f1": 0.46569668702256156,
+    "correct": 3556,
+    "tested": 8000,
+    "recognized_pairs": 28505,
+    "fallback_samples": 3824,
+    "silent_samples": 2778,
+    "retried_samples": 3204,
+    "total_retries": 6117
+  }
+}

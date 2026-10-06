@@ -161,6 +161,37 @@ class TestBalancedSampling(unittest.TestCase):
                 np.testing.assert_array_equal(np.sort(routing["input_routes"][dest]),
                                               np.sort(fields[source]))
 
+    def test_full_lifecycle_reset_preserves_only_device_history(self):
+        for mode in ("none", "lrs", "hrs"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as folder:
+                args = campaign.parse_args([
+                    "--output-dir", folder, "--crop-size", "4", "--kernel-size", "2",
+                    "--stride", "2", "--n-filters", "2", "--failure-mode", mode])
+                original = campaign.fresh_lifecycle_network(args, torch.device("cpu"))
+                pristine_weights = original.input_exc.weight.detach().clone()
+                pristine_theta = original.exc_neurons.theta.detach().clone()
+                with torch.no_grad():
+                    original.input_exc.weight[original.connection_mask] = 0.73
+                    original.exc_neurons.theta.add_(25.0)
+                    original.significant_update_counts[original.connection_mask] = 17
+                    original.cumulative_absolute_changes[original.connection_mask] = 2.5
+                    if mode != "none":
+                        idx = original.connection_mask.nonzero()[0]
+                        original.failed_synapses[idx[0], idx[1]] = True
+                original.set_input_routes(original.connected_input_indices[::original.n_filters].flip(0))
+                renewed = campaign.fresh_lifecycle_network(args, torch.device("cpu"), original)
+                self.assertIsNot(renewed, original)
+                healthy = renewed.connection_mask & ~renewed.failed_synapses
+                self.assertTrue(torch.equal(renewed.input_exc.weight[healthy], pristine_weights[healthy]))
+                self.assertTrue(torch.equal(renewed.exc_neurons.theta, pristine_theta))
+                self.assertTrue(renewed._identity_routes)
+                for name in ("significant_update_counts", "cumulative_absolute_changes", "failed_synapses"):
+                    self.assertTrue(torch.equal(getattr(renewed, name), getattr(original, name)))
+                if mode != "none":
+                    endpoint = 1.0 if mode == "lrs" else args.w_min
+                    self.assertTrue((renewed.input_exc.weight[renewed.failed_synapses] == endpoint).all())
+                self.assertTrue((renewed.input_exc.weight[~renewed.connection_mask] == 0).all())
+
     def test_two_epoch_campaign_all_modes(self):
         # Synthetic data validates the pipeline and artifacts, not MNIST accuracy.
         for mode in ("none", "lrs", "hrs"):
@@ -188,6 +219,13 @@ class TestBalancedSampling(unittest.TestCase):
                     for split, ds in (("train", FakeMNIST()), ("assign", FakeMNIST()), ("test", FakeMNIST(False))):
                         indices = np.load(stage / f"{split}_indices.npy")
                         np.testing.assert_array_equal(np.bincount(ds.targets.numpy()[indices]), np.full(10,2))
+                    initial = json.loads((stage / "cycle_initialization.json").read_text())
+                    self.assertTrue(initial["full_snn_reset"])
+                    if epoch == 2:
+                        previous = json.loads((root / "01_mnist" / "cycle_initialization.json").read_text())
+                        self.assertEqual(initial["initial_theta_mean"], previous["initial_theta_mean"])
+                        self.assertEqual(initial["retained_significant_updates"], rows[0]["cumulative_significant_updates"])
+                        self.assertEqual(initial["retained_failed_synapses"], rows[0]["cumulative_failed_synapses"])
                     counts = np.load(stage / "cumulative_significant_updates.npy")
                     mask = np.load(stage / "connection_mask.npy")
                     self.assertFalse(counts[~mask].any())

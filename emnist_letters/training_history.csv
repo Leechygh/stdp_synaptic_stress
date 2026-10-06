@@ -1,0 +1,2 @@
+epoch,training_examples,mean_excitatory_spikes,significant_updates_this_epoch,cumulative_significant_updates,mean_updates_per_synapse,max_updates_per_synapse
+1,48000,7.198541666666666,5091389,5091389,157.14163580246912,409
