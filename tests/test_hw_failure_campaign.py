@@ -1,5 +1,6 @@
 """Run with python -m unittest tests.test_hw_failure_campaign -v."""
 import tempfile
+import json
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -192,6 +193,61 @@ class TestBalancedSampling(unittest.TestCase):
                     self.assertTrue((renewed.input_exc.weight[renewed.failed_synapses] == endpoint).all())
                 self.assertTrue((renewed.input_exc.weight[~renewed.connection_mask] == 0).all())
 
+    def test_stop_after_completed_failure_cycle(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "run"
+            with patch.object(campaign.core, "make_datasets",
+                              side_effect=lambda args: (FakeMNIST(), FakeMNIST(False), list(map(str, range(10))))):
+                campaign.main(["--output-dir", str(root), "--epochs", "3", "--stop-on-failure",
+                               "--crop-size", "4", "--kernel-size", "2", "--stride", "2",
+                               "--n-filters", "2", "--time-steps", "6", "--train-limit", "20",
+                               "--assign-limit", "20", "--test-limit", "20", "--threads", "1",
+                               "--exc-threshold", "-64.9", "--max-rate-hz", "1000",
+                               "--max-retries", "0", "--max-plotted-neurons", "4",
+                               "--failure-mode", "lrs", "--failure-after-updates", "1",
+                               "--significant-update-threshold", "0.000001"])
+                rows = json.loads((root / "summary.json").read_text())
+                self.assertEqual(len(rows), 1)
+                self.assertGreater(rows[0]["cumulative_failed_synapses"], 0)
+                self.assertIsNotNone(rows[0]["accuracy"])
+                self.assertTrue((root / "01_mnist" / "local_diehl_cook_conductance.pth").exists())
+                self.assertFalse((root / "02_mnist").exists())
+                campaign.main(["--resume", str(root), "--epochs", "5"])
+                self.assertFalse((root / "02_mnist").exists())
+                campaign.main(["--resume", str(root), "--epochs", "2", "--no-stop-on-failure"])
+                self.assertTrue((root / "02_mnist" / "metrics.json").exists())
+
+    def test_resume_matches_uninterrupted_campaign(self):
+        with tempfile.TemporaryDirectory() as folder:
+            whole = Path(folder) / "whole"
+            split = Path(folder) / "split"
+            common = ["--crop-size", "4", "--kernel-size", "2", "--stride", "2",
+                      "--n-filters", "2", "--time-steps", "6", "--train-limit", "20",
+                      "--assign-limit", "20", "--test-limit", "20", "--threads", "1",
+                      "--exc-threshold", "-64.9", "--max-rate-hz", "1000",
+                      "--max-retries", "0", "--max-plotted-neurons", "4",
+                      "--failure-mode", "lrs", "--failure-after-updates", "1",
+                      "--significant-update-threshold", "0.000001",
+                      "--remap-method", "spread_stress"]
+            with patch.object(campaign.core, "make_datasets",
+                              side_effect=lambda args: (FakeMNIST(), FakeMNIST(False), list(map(str,range(10))))):
+                campaign.main(common + ["--output-dir", str(whole), "--epochs", "2"])
+                campaign.main(common + ["--output-dir", str(split), "--epochs", "1"])
+                before = (split / "01_mnist" / "metrics.json").read_bytes()
+                # Only resume target/total needed: all scientific settings are inherited.
+                campaign.main(["--resume", str(split), "--epochs", "2"])
+            self.assertEqual(before, (split / "01_mnist" / "metrics.json").read_bytes())
+            for cycle in (1, 2):
+                left, right = whole / f"{cycle:02d}_mnist", split / f"{cycle:02d}_mnist"
+                for name in ("weights", "cumulative_significant_updates", "cumulative_absolute_changes",
+                             "failed_synapses", "input_routes", "train_indices", "assign_indices", "test_indices"):
+                    np.testing.assert_array_equal(np.load(left / f"{name}.npy"), np.load(right / f"{name}.npy"))
+                lmetrics = json.loads((left / "metrics.json").read_text())
+                rmetrics = json.loads((right / "metrics.json").read_text())
+                self.assertEqual(lmetrics["accuracy"], rmetrics["accuracy"])
+                self.assertEqual(lmetrics["theta"], rmetrics["theta"])
+            self.assertEqual(len(json.loads((split / "summary.json").read_text())), 2)
+
     def test_two_epoch_campaign_all_modes(self):
         # Synthetic data validates the pipeline and artifacts, not MNIST accuracy.
         for mode in ("none", "lrs", "hrs"):
@@ -236,6 +292,103 @@ class TestBalancedSampling(unittest.TestCase):
                         endpoint = 1.0 if mode == "lrs" else 0.01
                         self.assertTrue((weights[failed] == endpoint).all())
                         self.assertTrue((counts[failed] == 1).all())
+
+
+class TestResumeMetadata(unittest.TestCase):
+    def make_run(self, root, cycles=2):
+        # Legacy life-cycle outputs already contain these files, no new format required.
+        config = {"full_snn_reset_between_cycles": True, "epochs": cycles,
+                  "train_limit": 10000, "n_filters": 100, "nu_pre": 0.012,
+                  "nu_post": 0.003, "theta_scale": 0.5, "remap_method": "spread_stress"}
+        (root / "config.json").write_text(json.dumps(config))
+        rows = []
+        for cycle in range(1, cycles + 1):
+            stage = root / f"{cycle:02d}_mnist"
+            stage.mkdir()
+            row = {"epoch": cycle, "accuracy": 0.8, "cumulative_significant_updates": 2 * cycle,
+                   "cumulative_failed_synapses": 0}
+            rows.append(row)
+            (stage / "metrics.json").write_text(json.dumps(row))
+            (stage / "local_diehl_cook_conductance.pth").write_bytes(b"not unpickled during resume")
+            for name, values in {
+                "connection_mask": np.array([[True, False], [False, True]]),
+                "cumulative_significant_updates": np.eye(2, dtype=np.int64) * cycle,
+                "cumulative_absolute_changes": np.eye(2) * cycle * .1,
+                "failed_synapses": np.zeros((2,2), dtype=bool),
+            }.items():
+                np.save(stage / f"{name}.npy", values)
+        (root / "summary.json").write_text(json.dumps(rows))
+        return config
+
+    def test_inherits_settings_and_accepts_both_resume_forms(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            self.make_run(root)
+            for tokens in (["--resume", folder], ["--resume", "--output-dir", folder]):
+                args = campaign.parse_args(tokens + ["--epochs", "60"])
+                self.assertEqual(args.epochs, 60)
+                self.assertEqual(args.n_filters, 100)
+                self.assertEqual(args.train_limit, 10000)
+                self.assertEqual(args.nu_pre, .012)
+                self.assertEqual(args.theta_scale, .5)
+                self.assertEqual(args.remap_method, "spread_stress")
+                self.assertEqual(args.output_dir, root.resolve())
+
+    def test_rejects_changed_experiment_and_nonempty_fresh_run(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            self.make_run(root)
+            for tokens in (["--resume", folder, "--nu-pre", "0.02"],
+                           ["--resume", folder, "--n-filters", "25"],
+                           ["--output-dir", folder]):
+                with self.assertRaises(SystemExit):
+                    campaign.parse_args(tokens)
+
+    def test_recovers_missing_summary_row_and_identifies_partial_tail(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            self.make_run(root)
+            rows = json.loads((root / "summary.json").read_text())
+            (root / "summary.json").write_text(json.dumps(rows[:1]))
+            partial = root / "03_mnist"
+            partial.mkdir()
+            (partial / "cycle_initialization.json").write_text("{}")
+            recovered, last, incomplete = campaign.resume_history(root)
+            self.assertEqual(recovered, rows)
+            self.assertEqual(last, root / "02_mnist")
+            self.assertEqual(incomplete, [partial])
+
+    def test_rejects_incomplete_committed_state(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            self.make_run(root)
+            (root / "02_mnist" / "failed_synapses.npy").unlink()
+            with self.assertRaises(ValueError):
+                campaign.resume_history(root)
+
+    def test_stop_on_failure_option_and_legacy_default(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            config = self.make_run(root)
+            args = campaign.parse_args(["--resume", folder, "--epochs", "60"])
+            self.assertFalse(args.stop_on_failure)
+            args = campaign.parse_args(["--resume", folder, "--epochs", "60", "--stop-on-failure"])
+            self.assertTrue(args.stop_on_failure)
+            config["stop_on_failure"] = True
+            (root / "config.json").write_text(json.dumps(config))
+            args = campaign.parse_args(["--resume", folder, "--no-stop-on-failure"])
+            self.assertFalse(args.stop_on_failure)
+            with self.assertRaises(SystemExit):
+                campaign.parse_args(["--resume", folder, "--stop-on-failure", "--failure-mode", "none"])
+
+    def test_rejects_old_continuous_learning_campaign(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            config = self.make_run(root)
+            config["full_snn_reset_between_cycles"] = False
+            (root / "config.json").write_text(json.dumps(config))
+            with self.assertRaises(SystemExit):
+                campaign.parse_args(["--resume", folder])
 
 
 if __name__ == "__main__":

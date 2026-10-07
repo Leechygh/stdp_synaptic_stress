@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import sys
 import time
 from pathlib import Path
 
@@ -28,8 +29,14 @@ def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--data-dir", type=Path, default=Path("datasets"))
     p.add_argument("--output-dir", type=Path)
+    p.add_argument("--resume", nargs="?", const="__OUTPUT_DIR__", metavar="RUN_DIR",
+                   help="Continue an existing life-cycle campaign; omit RUN_DIR to use --output-dir. "
+                        "Saved settings are inherited; --epochs is the total target, not extra cycles")
     p.add_argument("--epochs", "--rounds", type=int, default=10,
                    help="Total independent train/assign/test cycles, with a full SNN reset before each training")
+    p.add_argument("--stop-on-failure", action=argparse.BooleanOptionalAction, default=False,
+                   help="Stop after evaluating and saving the first cycle with failed synapses; "
+                        "--epochs remains the maximum total cycle count")
     p.add_argument("--train-limit", type=int, default=5000)
     p.add_argument("--train-only", action="store_true",
                    help="Save training, weights and stress diagnostics without assignment or evaluation")
@@ -64,7 +71,41 @@ def parse_args(argv=None):
     p.add_argument("--num-workers", type=int, default=0)
     p.add_argument("--threads", type=int, default=2)
     p.add_argument("--device", choices=("cpu", "cuda", "auto"), default="cpu")
-    args = p.parse_args(argv)
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    preliminary = p.parse_args(tokens)
+    saved = None
+    if preliminary.resume is not None:
+        resume_root = (preliminary.output_dir if preliminary.resume == "__OUTPUT_DIR__"
+                       else Path(preliminary.resume))
+        if resume_root is None:
+            p.error("Use --resume RUN_DIR or --resume --output-dir RUN_DIR")
+        resume_root = resume_root.resolve()
+        if preliminary.output_dir is not None and preliminary.output_dir.resolve() != resume_root:
+            p.error("--output-dir must match the campaign being resumed")
+        try:
+            saved = json.loads((resume_root / "config.json").read_text())
+        except (OSError, ValueError) as error:
+            p.error(f"Cannot read resume configuration: {error}")
+        if saved.get("full_snn_reset_between_cycles") is not True:
+            p.error("This is not an independent-training life-cycle campaign. "
+                    "Continuous-learning runs cannot be resumed as the same experiment")
+        # Inherit CLI settings only, excluding control fields from previous invocations.
+        defaults = {a.dest: saved[a.dest] for a in p._actions
+                    if a.dest in saved and a.dest not in ("help", "resume", "output_dir")}
+        p.set_defaults(**defaults)
+        args = p.parse_args(tokens)
+        # Runtime/location settings may change, scientific parameters must match.
+        mutable = {"resume", "output_dir", "epochs", "data_dir", "threads", "device",
+                   "num_workers", "max_plotted_neurons", "stress_save_every", "stop_on_failure", "help"}
+        for action in p._actions:
+            name = action.dest
+            if name not in mutable and name in saved and getattr(args, name) != saved[name]:
+                p.error(f"Cannot change --{name.replace('_', '-')} when resuming "
+                        f"(saved={saved[name]!r}, requested={getattr(args, name)!r})")
+        args.output_dir = resume_root
+        args.resume = str(resume_root)
+    else:
+        args = preliminary
     for name in ("epochs", "crop_size", "kernel_size", "stride", "n_filters", "time_steps",
                  "failure_after_updates", "max_plotted_neurons", "threads"):
         if getattr(args, name) <= 0:
@@ -85,12 +126,101 @@ def parse_args(argv=None):
         p.error("Retries, workers, save interval and seed must be nonnegative")
     if not 0 <= args.w_min <= 1 or not math.isfinite(args.w_min):
         p.error("--w-min must lie in [0,1]")
+    if args.stop_on_failure and args.failure_mode == "none":
+        p.error("--stop-on-failure requires --failure-mode lrs or hrs")
     args.dataset = "mnist"
     if args.output_dir is None:
         args.output_dir = Path("results/hw_failure") / args.failure_mode / args.remap_method
-    if args.output_dir.exists() and any(args.output_dir.iterdir()):
+    if args.resume is None and args.output_dir.exists() and any(args.output_dir.iterdir()):
         p.error(f"Output directory must be empty: {args.output_dir}")
     return args
+
+
+def resume_history(root):
+    """Read completed legacy/new cycles without unpickling model checkpoints.
+
+    A checkpoint plus metrics and all wear arrays marks a completed cycle. A
+    partially written final cycle is returned for archival and retraining.
+    """
+    stages = sorted((int(p.name.split("_")[0]), p) for p in root.glob("*_mnist")
+                    if p.is_dir() and p.name.split("_")[0].isdigit())
+    saved_rows = {}
+    summary_path = root / "summary.json"
+    if summary_path.exists():
+        try:
+            rows = json.loads(summary_path.read_text())
+            saved_rows = {int(row["epoch"]): row for row in rows}
+            if len(saved_rows) != len(rows):
+                raise ValueError("Duplicate cycles in summary.json")
+        except (ValueError, KeyError, TypeError) as error:
+            raise ValueError(f"Invalid summary.json: {error}") from error
+    required = ("metrics.json", "local_diehl_cook_conductance.pth",
+                "cumulative_significant_updates.npy", "cumulative_absolute_changes.npy",
+                "failed_synapses.npy", "connection_mask.npy")
+    summary, last_stage, incomplete = [], None, []
+    for cycle, stage in stages:
+        if incomplete or cycle != len(summary) + 1:
+            raise ValueError(f"Non-contiguous campaign or completed data after a partial cycle: {stage}")
+        if not all((stage / name).is_file() for name in required):
+            if cycle in saved_rows:
+                raise ValueError(f"Summary lists cycle {cycle}, but its saved state is incomplete")
+            incomplete.append(stage)
+            continue
+        metrics = json.loads((stage / "metrics.json").read_text())
+        if metrics.get("epoch") != cycle:
+            raise ValueError(f"Cycle number mismatch in {stage}")
+        # Prefer exact historical summary rows; recover a row if interrupted after checkpoint save.
+        row = saved_rows.get(cycle, {k: v for k, v in metrics.items()
+                                    if not isinstance(v, (dict, list))})
+        for key in ("accuracy", "cumulative_significant_updates", "cumulative_failed_synapses"):
+            if row.get(key) != metrics.get(key):
+                raise ValueError(f"Summary/metrics mismatch for {key} in cycle {cycle}")
+        summary.append(row)
+        last_stage = stage
+    if any(cycle > len(summary) for cycle in saved_rows):
+        raise ValueError("Summary refers to missing cycle directories")
+    if not summary:
+        raise ValueError("No completed cycle available to resume")
+    return summary, last_stage, incomplete
+
+
+@torch.no_grad()
+def restore_physical_history(network, stage):
+    """Restore only physical wear/failure buffers into a fresh network."""
+    physical = network.connection_mask.detach().cpu().numpy()
+    mask = np.load(stage / "connection_mask.npy", allow_pickle=False)
+    if not np.array_equal(mask, physical):
+        raise ValueError("Saved physical connectivity does not match this network")
+    names = {"significant_update_counts": "cumulative_significant_updates.npy",
+             "cumulative_absolute_changes": "cumulative_absolute_changes.npy",
+             "failed_synapses": "failed_synapses.npy"}
+    arrays = {}
+    for name, filename in names.items():
+        values = np.load(stage / filename, allow_pickle=False)
+        target = getattr(network, name)
+        if values.shape != tuple(target.shape) or not np.isfinite(values).all():
+            raise ValueError(f"Invalid shape or non-finite values in {filename}")
+        if (values < 0).any() or values[~physical].any():
+            raise ValueError(f"Invalid physical wear values in {filename}")
+        if name == "significant_update_counts" and not np.issubdtype(values.dtype, np.integer):
+            raise ValueError(f"Non-integer stress counts in {filename}")
+        if name == "failed_synapses" and values.dtype != np.bool_:
+            raise ValueError(f"Non-boolean failure mask in {filename}")
+        arrays[name] = values
+    metrics = json.loads((stage / "metrics.json").read_text())
+    if int(arrays["significant_update_counts"].sum()) != metrics["cumulative_significant_updates"]:
+        raise ValueError("Stress counts disagree with saved metrics")
+    if int(arrays["failed_synapses"].sum()) != metrics["cumulative_failed_synapses"]:
+        raise ValueError("Failure mask disagrees with saved metrics")
+    for name, values in arrays.items():
+        target = getattr(network, name)
+        target.copy_(torch.as_tensor(values, dtype=target.dtype, device=target.device))
+
+
+def atomic_json(path, value):
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps(value, indent=2))
+    temporary.replace(path)
 
 
 def balanced_indices(targets, size, rng):
@@ -164,7 +294,7 @@ def save_histogram(directory, incremental, cumulative, physical):
 
 
 def save_summary(directory, rows):
-    (directory / "summary.json").write_text(json.dumps(rows, indent=2))
+    atomic_json(directory / "summary.json", rows)
     core.save_csv(rows, directory / "summary.csv")
     fig, axes = plt.subplots(2, 1, figsize=(8, 7), sharex=True, constrained_layout=True)
     x = [r["epoch"] for r in rows]
@@ -219,6 +349,15 @@ def main(argv=None):
     device = core.choose_device(args.device)
     root = args.output_dir
     root.mkdir(parents=True, exist_ok=True)
+    summary, last_stage, incomplete = resume_history(root) if args.resume else ([], None, [])
+    start_epoch = len(summary) + 1
+    if args.stop_on_failure and summary and summary[-1]["cumulative_failed_synapses"] > 0:
+        print(f"Cycle {len(summary)} already has failures. Nothing to run with --stop-on-failure. "
+              "Use --no-stop-on-failure to continue studying degradation.")
+        return
+    if args.epochs < start_epoch:
+        raise ValueError(f"Campaign already has {len(summary)} completed cycles. "
+                         f"Use --epochs greater than {len(summary)} to extend it")
     config = {**vars(args), "data_dir": str(args.data_dir), "output_dir": str(root),
               "model": "LocalDiehlAndCookConductanceSJ", "w_max": 1.0,
               "sampling": "fresh independent exactly balanced draws without replacement within each subset",
@@ -231,7 +370,6 @@ def main(argv=None):
               "reset_programming_counted_as_stress": False,
               "stress_definition": "effective soft-bounded absolute delta weight >= threshold per simulation step, before fault jump",
               "fault_jump_counted_as_stress": False}
-    (root / "config.json").write_text(json.dumps(config, indent=2))
     train, test, class_names = core.make_datasets(args)
     # Reject impossible sizes before doing any training.
     requested_subsets = [(train.targets, args.train_limit)]
@@ -241,12 +379,22 @@ def main(argv=None):
         balanced_indices(targets, size, np.random.default_rng(args.seed))
     network = fresh_lifecycle_network(args, device)
     physical = network.connection_mask.cpu().numpy()
-    summary = []
     total_epochs = args.epochs
+    if last_stage is not None:
+        restore_physical_history(network, last_stage)
+        # Preserve interrupted output instead of overwriting it. Only the final
+        # uncommitted cycle can be retrained; all completed cycles remain intact.
+        for stage in incomplete:
+            archive = root / "interrupted_cycles"
+            archive.mkdir(exist_ok=True)
+            stage.rename(archive / f"{stage.name}_{time.time_ns()}")
+        print(f"Resuming after cycle {start_epoch - 1}; training cycles {start_epoch}..{total_epochs}. "
+              "Only physical wear and failures are restored; the SNN is reinitialized.")
+    atomic_json(root / "config.json", config)
     print(f"Device {device}, threads {args.threads}, {network.n_neurons} neurons, "
           f"{network.n_physical_synapses:,} physical synapses. "
           f"Failures {args.failure_mode} after {args.failure_after_updates} significant updates.")
-    for epoch in range(1, total_epochs + 1):
+    for epoch in range(start_epoch, total_epochs + 1):
         stage = root / f"{epoch:02d}_mnist"
         stage.mkdir()
         start_time = time.perf_counter()
@@ -333,7 +481,7 @@ def main(argv=None):
                         "stage": epoch, "dataset": "mnist", "args": stage_config,
                         "training_metrics": row}, stage / "local_diehl_cook_conductance.pth")
             summary.append(row)
-            (root / "summary.json").write_text(json.dumps(summary, indent=2))
+            atomic_json(root / "summary.json", summary)
             core.save_csv(summary, root / "summary.csv")
             save_histogram(stage, incremental, end_counts, physical)
             core.plot_local_maps(network, network.input_exc.weight, stage / "local_weight_heatmaps.png",
@@ -347,6 +495,9 @@ def main(argv=None):
             print(f"Significant updates {row['incremental_significant_updates']:,}; "
                   f"mean per synapse {row['cumulative_mean_per_synapse']:.3f}; "
                   f"max {row['max_updates_per_synapse']}; failures {row['cumulative_failed_synapses']:,}")
+            if args.stop_on_failure and row["cumulative_failed_synapses"] > 0:
+                print(f"Stopping after completed life cycle {epoch}: synaptic failures detected.")
+                break
             continue
         original_theta = network.exc_neurons.theta.detach().clone()
         theta_stats = {"scale": args.theta_scale, "original_min": float(original_theta.min()),
@@ -433,6 +584,9 @@ def main(argv=None):
         plt.close(fig)
         print(f"Accuracy {row['accuracy']:.3%}, failed {row['cumulative_failed_synapses']:,}/"
               f"{network.n_physical_synapses:,}")
+        if args.stop_on_failure and row["cumulative_failed_synapses"] > 0:
+            print(f"Stopping after completed life cycle {epoch}: synaptic failures detected.")
+            break
     print(f"Results saved in {root.resolve()}")
 
 
