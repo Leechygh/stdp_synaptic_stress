@@ -135,6 +135,30 @@ class TestHardwareFailures(unittest.TestCase):
 
 
 class TestBalancedSampling(unittest.TestCase):
+    def test_full_imbalanced_split_uses_each_sample_once(self):
+        # 60k training and 10k test requests both exceed the smallest class quota.
+        for counts in ([5900, 6100] * 5, [900, 1100] * 5):
+            targets = np.repeat(np.arange(10), counts)
+            first = campaign.balanced_indices(targets, len(targets), np.random.default_rng(7))
+            same = campaign.balanced_indices(targets, len(targets), np.random.default_rng(7))
+            other = campaign.balanced_indices(targets, len(targets), np.random.default_rng(8))
+            np.testing.assert_array_equal(np.sort(first), np.arange(len(targets)))
+            np.testing.assert_array_equal(np.bincount(targets[first]), counts)
+            np.testing.assert_array_equal(first, same)
+            self.assertFalse(np.array_equal(first, other))
+
+    def test_partial_sampling_preserves_previous_rng_behavior(self):
+        targets = np.repeat(np.arange(10), [5900, 6100] * 5)
+        for size in (5000, 10000):
+            legacy_rng = np.random.default_rng(7)
+            selected = []
+            for label in range(10):
+                selected.extend(legacy_rng.choice(np.flatnonzero(targets == label),
+                                                 size // 10, replace=False).tolist())
+            expected = legacy_rng.permutation(np.asarray(selected, dtype=np.int64))
+            actual = campaign.balanced_indices(targets, size, np.random.default_rng(7))
+            np.testing.assert_array_equal(actual, expected)
+
     def test_exact_balance_unique_reproducible_and_fresh(self):
         targets = np.repeat(np.arange(10), 30)
         first = campaign.balanced_indices(targets, 100, np.random.default_rng(1))

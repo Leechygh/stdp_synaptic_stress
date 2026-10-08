@@ -224,8 +224,16 @@ def atomic_json(path, value):
 
 
 def balanced_indices(targets, size, rng):
-    """Uniform draw without replacement within each class, then random order."""
+    """Shuffle every sample for a full split; balance smaller subsets exactly.
+
+    MNIST class sizes are unequal. Requesting the entire split must retain its
+    natural class frequencies, with no duplication or omission of samples.
+    """
     targets = np.asarray(targets)
+    if size > 0 and size == len(targets):
+        return rng.permutation(np.arange(len(targets), dtype=np.int64))
+    if size > len(targets):
+        raise ValueError(f"Requested {size} examples, but this split contains {len(targets)}")
     if size <= 0 or size % 10:
         raise ValueError("Balanced subset size must be positive and divisible by 10")
     per_class = size // 10
@@ -360,7 +368,7 @@ def main(argv=None):
                          f"Use --epochs greater than {len(summary)} to extend it")
     config = {**vars(args), "data_dir": str(args.data_dir), "output_dir": str(root),
               "model": "LocalDiehlAndCookConductanceSJ", "w_max": 1.0,
-              "sampling": "fresh independent exactly balanced draws without replacement within each subset",
+              "sampling": "full splits shuffled once with natural class frequencies; smaller subsets exactly balanced without replacement",
               "train_assignment_overlap": "allowed", "adaptation_persists_across_epochs": False,
               "experiment": "independent_training_life_cycles",
               "full_snn_reset_between_cycles": True,
@@ -442,9 +450,9 @@ def main(argv=None):
         # Isolate training Poisson streams from previous assignment/test sizes and retries.
         core.seed_everything(args.seed + epoch * 3)
         if args.train_only:
-            print(f"Life cycle {epoch}/{total_epochs}, balanced training subset {len(train_ids)} (training only)")
+            print(f"Life cycle {epoch}/{total_epochs}, training samples {len(train_ids)} (training only)")
         else:
-            print(f"Life cycle {epoch}/{total_epochs}, balanced train/assign/test "
+            print(f"Life cycle {epoch}/{total_epochs}, train/assign/test "
                   f"{len(train_ids)}/{len(assign_ids)}/{len(test_ids)}")
         train_start = time.perf_counter()
         history = core.train_unsupervised(network, loaders[0], args, device)
