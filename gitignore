@@ -1,0 +1,30 @@
+datasets/
+results/
+mnist_diehl_cook_results/
+remapping_results/
+estimation_results/
+
+graph.py
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Trained weights
+*.pth
+*.pt
+*.ckpt
+*.png
+*.npz
+
+# IDE and operating-system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Virtual environments
+venv/
+.venv/
+sjbench/
+
