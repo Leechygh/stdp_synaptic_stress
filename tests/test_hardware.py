@@ -1,4 +1,4 @@
-"""Run with python -m unittest tests.test_hw_failure_campaign -v."""
+"""Run with python -m unittest tests.test_hardware -v."""
 import tempfile
 import json
 import unittest
@@ -9,8 +9,8 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from network.local_DC_hw_aware import LocalDiehlAndCookConductanceSJ, soft_clip_weights
-from tests import train_test_sequence_hw_aware as campaign
+from synaptic_stress.model import LocalDiehlAndCookConductanceSJ, soft_clip_weights
+from synaptic_stress import campaign
 
 
 class FakeMNIST(Dataset):

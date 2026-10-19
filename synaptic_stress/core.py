@@ -23,10 +23,9 @@ import torch
 from matplotlib.colors import Normalize
 from torch import Tensor
 from torch.utils.data import DataLoader, Subset
-from torchvision import datasets, transforms
 from tqdm import tqdm
 
-from network.local_DC_hw_aware import LocalDiehlAndCookConductanceSJ, poisson_encode
+from .model import LocalDiehlAndCookConductanceSJ, poisson_encode
 
 def seed_everything(seed: int) -> None:
     random.seed(seed)
@@ -44,40 +43,7 @@ def choose_device(requested: str) -> torch.device:
     return torch.device(requested)
 
 
-def make_datasets(args: argparse.Namespace):
-    transform_steps = []
-    if args.crop_size != 28:
-        transform_steps.append(transforms.CenterCrop(args.crop_size))
-    transform_steps.append(transforms.ToTensor())
-    transform = transforms.Compose(transform_steps)
-    common = dict(root=args.data_dir, download=True, transform=transform)
-    if args.dataset == "mnist":
-        train = datasets.MNIST(train=True, **common)
-        test = None if getattr(args, "train_only", False) else datasets.MNIST(train=False, **common)
-        class_names = [str(i) for i in range(10)]
-    elif args.dataset == "kmnist":
-        train = datasets.KMNIST(train=True, **common)
-        test = datasets.KMNIST(train=False, **common)
-        class_names = [str(i) for i in range(10)]
-    else:
-        train = datasets.EMNIST(split="letters", train=True, **common)
-        test = datasets.EMNIST(split="letters", train=False, **common)
-        # TorchVision Letters targets are 1..26. Use A..J for ten classes.
-        train = Subset(train, torch.where(train.targets <= 10)[0].tolist())
-        test = Subset(test, torch.where(test.targets <= 10)[0].tolist())
-        class_names = [chr(ord("A") + i) for i in range(10)]
-    return train, test, class_names
-
-
-def limited(dataset, limit: int):
-    return dataset if limit <= 0 or limit >= len(dataset) else Subset(dataset, range(limit))
-
-
-def loader(dataset, limit: int, shuffle: bool, workers: int) -> DataLoader:
-    return DataLoader(
-        limited(dataset, limit), batch_size=1, shuffle=shuffle,
-        num_workers=workers, pin_memory=torch.cuda.is_available(),
-    )
+from .data import make_datasets
 
 
 @contextmanager
@@ -93,6 +59,8 @@ def frozen_theta(network: LocalDiehlAndCookConductanceSJ) -> Iterator[None]:
 
 @torch.no_grad()
 def encode(image: Tensor, args: argparse.Namespace, device: torch.device) -> Tensor:
+    if args.dataset == "nmnist":
+        return image.to(device, non_blocking=True).transpose(0, 1).flatten(2)
     return poisson_encode(
         image.to(device, non_blocking=True), args.time_steps, args.max_rate_hz, 1.0
     )
@@ -111,14 +79,14 @@ def spike_sequence(ae: Tensor) -> List[int]:
 def run_evaluation_sample(network, image, args, device):
     """Encode until output spikes occur or the retry budget is exhausted."""
     image = image.to(device, non_blocking=True)
-    for attempt in range(args.max_retries + 1):
-        spikes = poisson_encode(
-            image, args.time_steps, args.max_rate_hz, 1.0)
+    retries = 0 if args.dataset == "nmnist" else args.max_retries
+    for attempt in range(retries + 1):
+        spikes = encode(image, args, device)
         sequence = spike_sequence(network(spikes, learn=False)["Ae"])
         network.reset_state()
         if sequence:
             return sequence, attempt
-    return [], args.max_retries
+    return [], retries
 
 
 @torch.no_grad()
@@ -171,9 +139,7 @@ def build_ngram_tables(network, assign_loader, n_classes, args, device):
                    "silent_after_retries": 0}
     with frozen_theta(network):
         for image, label in tqdm(assign_loader, desc="Building hard/soft 2-gram tables"):
-            target = int(label.item())
-            if args.dataset == "emnist_letters":
-                target -= 1  # TorchVision EMNIST letters labels are 1..26.
+            target = getattr(args, "label_map", {}).get(int(label.item()), int(label.item()))
             sequence, retries = run_evaluation_sample(
                 network, image, args, device)
             retry_stats["retried_samples"] += int(retries > 0)
@@ -241,7 +207,7 @@ def evaluate(network, test_loader, pair_counts, neuron_counts, n_classes, args, 
         for image, label in tqdm(test_loader, desc="Hard + soft 2-gram test"):
             sequence, retries = run_evaluation_sample(
                 network, image, args, device)
-            target = int(label.item()) - (1 if args.dataset == "emnist_letters" else 0)
+            target = getattr(args, "label_map", {}).get(int(label.item()), int(label.item()))
             for name, soft in (("soft_2gram", True),):
                 prediction, _, recognized, fallback = predict_2gram(
                     sequence, pair_counts, neuron_counts, n_classes, soft)

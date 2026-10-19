@@ -1,4 +1,4 @@
-"""MNIST-only hardware-aware STDP lifetime campaigns with independent trainings.
+"""MNIST/N-MNIST hardware-aware STDP lifetime campaigns with independent trainings.
 
 Every cycle starts from a fresh SNN: healthy weights, adaptation and transient
 state are reinitialized. Only physical wear and permanent stuck faults persist.
@@ -21,12 +21,18 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader, Subset
 
-from network.local_DC_hw_aware import LocalDiehlAndCookConductanceSJ
-from tests import hw_stress_core as core
+from .model import LocalDiehlAndCookConductanceSJ
+from . import core
+from .data import balanced_indices, cycle_classes
 
 
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--dataset", choices=("mnist", "nmnist", "kmnist"), default="mnist")
+    p.add_argument("--classes-per-cycle", type=int, choices=(5, 10), default=10)
+    p.add_argument("--class-policy", choices=("per-cycle", "fixed"), default="per-cycle")
+    p.add_argument("--event-start-ms", type=int, default=0)
+    p.add_argument("--polarity", choices=("on", "off", "merged"), default="merged")
     p.add_argument("--data-dir", type=Path, default=Path("datasets"))
     p.add_argument("--output-dir", type=Path)
     p.add_argument("--resume", nargs="?", const="__OUTPUT_DIR__", metavar="RUN_DIR",
@@ -112,23 +118,25 @@ def parse_args(argv=None):
             p.error(f"--{name.replace('_', '-')} must be positive")
     for name in ("train_limit", "assign_limit", "test_limit"):
         value = getattr(args, name)
-        if value <= 0 or value % 10:
-            p.error(f"--{name.replace('_', '-')} must be positive and divisible by 10 for exact balance")
+        if value <= 0 or value % args.classes_per_cycle:
+            p.error(f"--{name.replace('_', '-')} must be positive and divisible by classes-per-cycle for exact balance")
     for name in ("tau", "tau_theta", "tau_trace", "significant_update_threshold", "max_rate_hz"):
         if not math.isfinite(getattr(args, name)) or getattr(args, name) <= 0:
             p.error(f"--{name.replace('_', '-')} must be finite and positive")
     for name in ("theta_scale", "nu_pre", "nu_post", "theta_plus", "local_inhibition", "exc"):
         if not math.isfinite(getattr(args, name)) or getattr(args, name) < 0:
             p.error(f"--{name.replace('_', '-')} must be finite and nonnegative")
-    if args.crop_size > 28 or args.kernel_size > args.crop_size:
-        p.error("Require kernel-size <= crop-size <= 28")
+    maximum = 34 if args.dataset == "nmnist" else 28
+    if args.crop_size > maximum or args.kernel_size > args.crop_size:
+        p.error(f"Require kernel-size <= crop-size <= {maximum}")
+    if args.event_start_ms < 0:
+        p.error("--event-start-ms must be nonnegative")
     if args.max_retries < 0 or args.num_workers < 0 or args.stress_save_every < 0 or args.seed < 0:
         p.error("Retries, workers, save interval and seed must be nonnegative")
     if not 0 <= args.w_min <= 1 or not math.isfinite(args.w_min):
         p.error("--w-min must lie in [0,1]")
     if args.stop_on_failure and args.failure_mode == "none":
         p.error("--stop-on-failure requires --failure-mode lrs or hrs")
-    args.dataset = "mnist"
     if args.output_dir is None:
         args.output_dir = Path("results/hw_failure") / args.failure_mode / args.remap_method
     if args.resume is None and args.output_dir.exists() and any(args.output_dir.iterdir()):
@@ -142,7 +150,7 @@ def resume_history(root):
     A checkpoint plus metrics and all wear arrays marks a completed cycle. A
     partially written final cycle is returned for archival and retraining.
     """
-    stages = sorted((int(p.name.split("_")[0]), p) for p in root.glob("*_mnist")
+    stages = sorted((int(p.name.split("_")[0]), p) for p in root.glob("*_*")
                     if p.is_dir() and p.name.split("_")[0].isdigit())
     saved_rows = {}
     summary_path = root / "summary.json"
@@ -223,29 +231,6 @@ def atomic_json(path, value):
     temporary.replace(path)
 
 
-def balanced_indices(targets, size, rng):
-    """Shuffle every sample for a full split; balance smaller subsets exactly.
-
-    MNIST class sizes are unequal. Requesting the entire split must retain its
-    natural class frequencies, with no duplication or omission of samples.
-    """
-    targets = np.asarray(targets)
-    if size > 0 and size == len(targets):
-        return rng.permutation(np.arange(len(targets), dtype=np.int64))
-    if size > len(targets):
-        raise ValueError(f"Requested {size} examples, but this split contains {len(targets)}")
-    if size <= 0 or size % 10:
-        raise ValueError("Balanced subset size must be positive and divisible by 10")
-    per_class = size // 10
-    selected = []
-    for label in range(10):
-        candidates = np.flatnonzero(targets == label)
-        if per_class > len(candidates):
-            raise ValueError(f"Class {label} has {len(candidates)} examples, need {per_class}")
-        selected.extend(rng.choice(candidates, per_class, replace=False).tolist())
-    return rng.permutation(np.asarray(selected, dtype=np.int64))
-
-
 def subset_loader(dataset, indices, workers):
     # Indices already have a reproducible random order, no shared RNG with Poisson.
     return DataLoader(Subset(dataset, indices.tolist()), batch_size=1, shuffle=False,
@@ -263,8 +248,12 @@ def local_routing(network, dataset, indices, mode, seed):
     rng = np.random.default_rng(seed)
     activity = np.zeros(network.n_input, dtype=np.float64)
     if mode == "spread_stress":
-        for index in indices:
-            activity += dataset[int(index)][0].numpy().reshape(-1)
+        from tqdm import tqdm
+        for index in tqdm(indices, desc="Estimating routing activity"):
+            sample = dataset[int(index)][0].numpy()
+            if sample.ndim == 3 and sample.shape[0] != 1:
+                sample = sample.sum(axis=0)
+            activity += sample.reshape(-1)
         activity /= len(indices)
     counts = network.significant_update_counts.cpu().numpy()
     field_wear = np.stack([
@@ -379,12 +368,19 @@ def main(argv=None):
               "stress_definition": "effective soft-bounded absolute delta weight >= threshold per simulation step, before fault jump",
               "fault_jump_counted_as_stress": False}
     train, test, class_names = core.make_datasets(args)
+    if args.dataset == "nmnist":
+        manifest = {"train": train.files, "test": None if test is None else test.files}
+        manifest_path = root / "dataset_manifest.json"
+        if args.resume:
+            if not manifest_path.exists() or json.loads(manifest_path.read_text()) != manifest:
+                raise ValueError("N-MNIST file ordering differs from the saved dataset manifest")
     # Reject impossible sizes before doing any training.
     requested_subsets = [(train.targets, args.train_limit)]
     if not args.train_only:
         requested_subsets.extend(((train.targets, args.assign_limit), (test.targets, args.test_limit)))
     for targets, size in requested_subsets:
-        balanced_indices(targets, size, np.random.default_rng(args.seed))
+        for cycle in range(start_epoch, args.epochs + 1):
+            balanced_indices(targets, size, np.random.default_rng(args.seed), cycle_classes(args, cycle))
     network = fresh_lifecycle_network(args, device)
     physical = network.connection_mask.cpu().numpy()
     total_epochs = args.epochs
@@ -398,12 +394,14 @@ def main(argv=None):
             stage.rename(archive / f"{stage.name}_{time.time_ns()}")
         print(f"Resuming after cycle {start_epoch - 1}; training cycles {start_epoch}..{total_epochs}. "
               "Only physical wear and failures are restored; the SNN is reinitialized.")
+    if args.dataset == "nmnist" and not args.resume:
+        atomic_json(manifest_path, manifest)
     atomic_json(root / "config.json", config)
     print(f"Device {device}, threads {args.threads}, {network.n_neurons} neurons, "
           f"{network.n_physical_synapses:,} physical synapses. "
           f"Failures {args.failure_mode} after {args.failure_after_updates} significant updates.")
     for epoch in range(start_epoch, total_epochs + 1):
-        stage = root / f"{epoch:02d}_mnist"
+        stage = root / f"{epoch:02d}_{args.dataset}"
         stage.mkdir()
         start_time = time.perf_counter()
         if epoch > 1:
@@ -424,11 +422,16 @@ def main(argv=None):
         # Independent named streams ensure changing assignment sizes cannot alter training draws.
         streams = [np.random.default_rng(np.random.SeedSequence([args.seed, epoch, stream]))
                    for stream in range(3)]
-        train_ids = balanced_indices(train.targets, args.train_limit, streams[0])
+        selected_classes = cycle_classes(args, epoch)
+        args.label_map = {int(label): i for i, label in enumerate(selected_classes)}
+        class_names = [str(label) for label in selected_classes]
+        atomic_json(stage / "classes.json", {"original_labels": selected_classes.tolist(),
+                    "readout_labels": list(range(len(selected_classes)))})
+        train_ids = balanced_indices(train.targets, args.train_limit, streams[0], selected_classes)
         sampled_splits = [("train", train_ids)]
         if not args.train_only:
-            assign_ids = balanced_indices(train.targets, args.assign_limit, streams[1])
-            test_ids = balanced_indices(test.targets, args.test_limit, streams[2])
+            assign_ids = balanced_indices(train.targets, args.assign_limit, streams[1], selected_classes)
+            test_ids = balanced_indices(test.targets, args.test_limit, streams[2], selected_classes)
             sampled_splits.extend((("assign", assign_ids), ("test", test_ids)))
         for name, ids in sampled_splits:
             np.save(stage / f"{name}_indices.npy", ids)
@@ -467,7 +470,7 @@ def main(argv=None):
             np.save(stage / f"{name}.npy", array)
         np.save(stage / "cumulative_absolute_changes.npy", network.cumulative_absolute_changes.cpu().numpy())
         if args.train_only:
-            row = {**history[0], "stage": epoch, "dataset": "mnist", "train_only": True,
+            row = {**history[0], "stage": epoch, "dataset": args.dataset, "train_only": True, "selected_classes": selected_classes.tolist(),
                    "accuracy": None, "evaluation_performed": False,
                    "failure_mode": args.failure_mode,
                    "significant_update_threshold": args.significant_update_threshold,
@@ -480,13 +483,13 @@ def main(argv=None):
                    "training_seconds": training_seconds,
                    "n_physical_plastic_synapses": network.n_physical_synapses,
                    "w_min": args.w_min, "w_max": 1.0}
-            stage_config = {**config, "epoch": epoch, "output_dir": str(stage)}
+            stage_config = {**config, "epoch": epoch, "output_dir": str(stage), "selected_classes": selected_classes.tolist()}
             (stage / "config.json").write_text(json.dumps(stage_config, indent=2))
             (stage / "metrics.json").write_text(json.dumps(row, indent=2))
             core.save_csv(history, stage / "training_history.csv")
             np.save(stage / "weights.npy", network.input_exc.weight.detach().cpu().numpy())
             torch.save({"model_state_dict": network.state_dict(), "epoch": epoch,
-                        "stage": epoch, "dataset": "mnist", "args": stage_config,
+                        "stage": epoch, "dataset": args.dataset, "args": stage_config,
                         "training_metrics": row}, stage / "local_diehl_cook_conductance.pth")
             summary.append(row)
             atomic_json(root / "summary.json", summary)
@@ -516,15 +519,15 @@ def main(argv=None):
         try:
             core.seed_everything(args.seed + epoch * 3 + 1)
             pair_labels, neuron_labels, pair_counts, neuron_counts, n_assigned, retry_stats = (
-                core.build_ngram_tables(network, loaders[1], 10, args, device))
+                core.build_ngram_tables(network, loaders[1], len(selected_classes), args, device))
             core.seed_everything(args.seed + epoch * 3 + 2)
-            eval_metrics, matrices = core.evaluate(network, loaders[2], pair_counts, neuron_counts, 10, args, device)
+            eval_metrics, matrices = core.evaluate(network, loaders[2], pair_counts, neuron_counts, len(selected_classes), args, device)
         finally:
             with torch.no_grad():
                 network.exc_neurons.theta.copy_(original_theta)
             network.reset_state()
         result = eval_metrics["soft_2gram"]
-        row = {"stage": epoch, "epoch": epoch, "round": epoch, "dataset": "mnist",
+        row = {"stage": epoch, "epoch": epoch, "round": epoch, "dataset": args.dataset,
                "remap_method": "identity" if epoch == 1 else args.remap_method,
                "failure_mode": args.failure_mode, "failure_after_updates": args.failure_after_updates,
                "accuracy": result["accuracy"], "balanced_accuracy": result["balanced_accuracy"],
@@ -551,7 +554,7 @@ def main(argv=None):
                "n_output_neurons": network.n_neurons, "w_min": args.w_min, "w_max": 1.0}
         weights = network.input_exc.weight.detach().cpu().numpy()[physical]
         metrics = {**row, "soft_2gram": result, "assignment_retry_stats": retry_stats,
-                   "theta": theta_stats, "class_names": class_names,
+                   "theta": theta_stats, "class_names": class_names, "selected_classes": selected_classes.tolist(),
                    "weight_stats": {"min": float(weights.min()), "max": float(weights.max()),
                                     "mean": float(weights.mean()), "std": float(weights.std())}}
         serial_pairs = np.asarray([(a, b, label) for (a,b), label in pair_labels.items()], dtype=np.int64).reshape(-1,3)
@@ -559,12 +562,12 @@ def main(argv=None):
         np.save(stage / "neuron_fallback_labels.npy", neuron_labels)
         np.save(stage / "soft_2gram_confusion.npy", matrices["soft_2gram"])
         np.save(stage / "weights.npy", network.input_exc.weight.detach().cpu().numpy())
-        stage_config = {**config, "epoch": epoch, "output_dir": str(stage)}
+        stage_config = {**config, "epoch": epoch, "output_dir": str(stage), "selected_classes": selected_classes.tolist()}
         (stage / "config.json").write_text(json.dumps(stage_config, indent=2))
         (stage / "metrics.json").write_text(json.dumps(metrics, indent=2))
         core.save_csv(history, stage / "training_history.csv")
         checkpoint = {"model_state_dict": network.state_dict(), "stage": epoch, "epoch": epoch,
-                      "dataset": "mnist", "args": stage_config, "class_names": class_names,
+                      "dataset": args.dataset, "args": stage_config, "class_names": class_names, "selected_classes": selected_classes.tolist(),
                       "accuracy": result["accuracy"], "evaluation_metrics": eval_metrics,
                       "evaluation_theta": theta_stats, "two_gram_labels": serial_pairs,
                       "neuron_fallback_labels": neuron_labels, "pair_counts": pair_counts,

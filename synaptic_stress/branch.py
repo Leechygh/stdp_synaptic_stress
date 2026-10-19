@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Branch a fault-free prefix of an LRS life-cycle run into an HRS run.
 
-Compatible with tests.train_test_sequence_hw_aware resume format.
-Original MNIST results are never modified.
+Compatible with synaptic_stress run resume format.
+Original campaign results are never modified.
 """
 import argparse
 import csv
@@ -40,8 +40,6 @@ def main():
     cfg = json.loads((src / 'config.json').read_text())
     if cfg.get('failure_mode') != 'lrs':
         ap.error('Source must be an LRS run')
-    if cfg.get('dataset', 'mnist') != 'mnist':
-        ap.error('Source must be a MNIST campaign')
     if cfg.get('full_snn_reset_between_cycles') is not True:
         ap.error('Source does not declare independent life-cycle training')
     rows = json.loads((src / 'summary.json').read_text())
@@ -50,7 +48,7 @@ def main():
         ap.error('Duplicate cycle numbers in summary')
     stages = []
     for cycle in range(1, a.through_cycle + 1):
-        candidates = [p for p in src.glob('*_mnist') if p.is_dir()
+        candidates = [p for p in src.glob('*_*') if p.is_dir()
                       and p.name.split('_')[0].isdigit()
                       and int(p.name.split('_')[0]) == cycle]
         if len(candidates) != 1:
@@ -80,14 +78,17 @@ def main():
           f'max {int(counts[mask].max())} on any synapse')
     # All validations are finished before touching the destination.
     dst.mkdir(parents=True)
+    if (src / 'dataset_manifest.json').exists():
+        shutil.copy2(src / 'dataset_manifest.json', dst / 'dataset_manifest.json')
     for stage in stages:
         out = dst / stage.name
         if a.full_copy:
             shutil.copytree(stage, out)
         else:
             out.mkdir()
-            for name in REQUIRED:
-                shutil.copy2(stage / name, out / name)
+            for name in (*REQUIRED, 'classes.json', 'train_indices.npy', 'assign_indices.npy', 'test_indices.npy'):
+                if (stage / name).exists():
+                    shutil.copy2(stage / name, out / name)
     selected = [by_cycle[k] for k in range(1, a.through_cycle + 1)]
     (dst / 'summary.json').write_text(json.dumps(selected, indent=2) + '\n')
     with (dst / 'summary.csv').open('w', newline='') as f:

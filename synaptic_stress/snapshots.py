@@ -25,7 +25,7 @@ OPTIONAL_FILES = {
 
 def load_cycle(source, cycle):
     candidates = sorted(
-        p for p in source.glob('*_mnist')
+        p for p in source.glob('*_*')
         if p.is_dir()
         and p.name.split('_')[0].isdigit()
         and int(p.name.split('_')[0]) == cycle
@@ -72,7 +72,7 @@ def main():
         if cycle == 0:
             # Validate and derive the correct physical shape from the first saved cycle.
             if template is None:
-                first=min([int(p.name.split('_')[0]) for p in src.glob('*_mnist') if p.name.split('_')[0].isdigit()], default=None)
+                first=min([int(p.name.split('_')[0]) for p in src.glob('*_*') if p.name.split('_')[0].isdigit()], default=None)
                 if first is None: raise FileNotFoundError('No completed *_mnist checkpoints found')
                 template,_=load_cycle(src,first)
             cm=np.asarray(template['connection_mask']).astype(bool)

@@ -1,8 +1,6 @@
 numpy
 matplotlib
 torch
+torchvision
 spikingjelly
-tensorboard
 tqdm
-itertools
-medmnist

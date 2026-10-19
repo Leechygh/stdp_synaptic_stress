@@ -1,16 +1,231 @@
-# Synaptic stress — Local Diehl & Cook
+# Synaptic stress and hardware failure
 
-This repository implements Local Diehl & Cook SNNs, hardware-aware soft-bounded STDP,
-physical synaptic wear/failure life cycles, wear-based remapping, and transfer tests.
+A compact runner for independent train → assign → test cycles with the existing
+local, soft-bounded Diehl–Cook SNN. Supports MNIST, N-MNIST and KMNIST.
+All executable code lives in `synaptic_stress/`; `tests/` contains regression tests.
+EMNIST support and its dedicated transfer/plot scripts have been removed.
 
-**For the current 4 MNIST + 4 EMNIST experiment, start with [REPRODUCIBILITY.md](REPRODUCIBILITY.md).**
+## 1. Install and check
 
-Existing workflows remain available:
+Use Python 3.10 or newer. From this folder, in your existing Anaconda environment:
 
-```bash
-python3 -m tests.train_test_sequence_hw_aware --help
-python3 -m tests.run_emnist_letters_transfer --help
-python3 report_all.py --results results --output-dir reports/failure_60_cycles --heatmaps
+```sh
+python -m pip install -r requirements.txt
+python -m unittest discover -s tests -v
+python -m synaptic_stress --help
 ```
 
-Legacy research notes are preserved in `README_hw_failure.md`.
+The tests use small synthetic images/events and do not download datasets.
+Commands below are single lines, usable in PowerShell or Linux. CPU with two
+threads is the default. Training, assignment, testing and routing estimation have
+tqdm progress bars. Large experiments run on your machine; the included tests do
+not establish real-dataset accuracy or endurance.
+
+## 2. Data and input semantics
+
+**MNIST/KMNIST:** `--dataset mnist` or `--dataset kmnist`; torchvision downloads
+them into `--data-dir`. Images are center-cropped and Poisson encoded, as before.
+
+**N-MNIST:** `--dataset nmnist`. Provide the original `Train.zip` and `Test.zip`
+inside `--data-dir`, or extracted `Train/0/*.bin` through `Train/9/*.bin` and
+`Test/0/*.bin` through `Test/9/*.bin`. Extracted folders take precedence. No manual
+conversion is needed. The reader loads samples lazily; the dataset is not held
+in RAM. Archives are read without extracting them.
+
+N-MNIST uses actual events, not Poisson encoding:
+
+- 1 ms simulation bins; `--time-steps 105` covers 105 ms.
+- `--event-start-ms 0` starts at recording time zero. A different start selects
+  another temporal window; timestamps are not shifted to the first event.
+- Center crop from the 34×34 sensor to `--crop-size` (default 20).
+- `--polarity merged` combines ON/OFF into one input plane. Use `on` or `off` for
+  a single polarity. **Separate ON/OFF channels are not implemented.** This
+  preserves the existing model's 2D connectivity and physical synapse count.
+- Multiple events at one pixel in one bin become one binary spike.
+- `--max-rate-hz` and silent-sample retries apply only to image datasets.
+  Event inputs are evaluated once, without replay retries.
+
+This is the hardware-aware local Diehl–Cook model fed with events, not the
+shared-weight Iyer–Basu or PCL implementation from another repository. Its
+N-MNIST hyperparameters need empirical validation. File format reference:
+[Garrick Orchard, N-MNIST](https://sites.google.com/site/garrickorchard/datasets/n-mnist).
+
+## 3. Five random classes per cycle
+
+Add `--classes-per-cycle 5`. For each cycle, five distinct original digits are
+selected uniformly without replacement; the same five are used for train,
+assignment and test. The default `--class-policy per-cycle` makes a new random
+draw each cycle (a draw may naturally repeat). `--class-policy fixed` selects
+five once for the whole campaign. Both policies are deterministic from `--seed`.
+The same seed gives the same class/sample draws across failure/remapping methods,
+and resuming reproduces the uninterrupted schedule.
+
+The limits are **total samples**, not samples per class. Smaller subsets are
+exactly balanced and drawn without replacement. Train and assignment subsets
+come from the training split and may overlap; test samples come only from the
+test split. Each cycle stores original dataset indices plus `classes.json`.
+Internally, the selected original digits map to readout labels 0–4; confusion
+matrices, balanced accuracy and macro-F1 use only these five classes.
+
+**Use `--test-limit 4000` for five classes.** A balanced 5,000-sample subset is
+usually impossible because several test classes have fewer than 1,000 samples.
+Oversized requests fail before training and report the maximum balanced size.
+A request for exactly all available examples in the selected classes instead
+keeps their natural frequencies. No oversampling or train/test mixing occurs.
+For ten classes, use `--classes-per-cycle 10` (default).
+
+## 4. Run one campaign
+
+N-MNIST, five fresh classes per cycle, 10 cycles, 5k train / 5k assign / 4k test:
+
+```sh
+python -m synaptic_stress run --dataset nmnist --data-dir dataset --classes-per-cycle 5 --class-policy per-cycle --epochs 10 --train-limit 5000 --assign-limit 5000 --test-limit 4000 --crop-size 20 --kernel-size 12 --stride 4 --n-filters 100 --time-steps 105 --polarity merged --nu-pre 0.012 --nu-post 0.003 --theta-scale 0.5 --significant-update-threshold 0.005 --failure-after-updates 1000 --failure-mode lrs --remap-method no_remap --threads 2 --device cpu --output-dir results/nmnist_5class_lrs
+```
+
+For the previous rate-coded MNIST setup with all ten digits:
+
+```sh
+python -m synaptic_stress run --dataset mnist --data-dir datasets --epochs 15 --train-limit 10000 --assign-limit 5000 --test-limit 5000 --crop-size 20 --kernel-size 12 --stride 4 --n-filters 100 --time-steps 250 --max-rate-hz 60 --nu-pre 0.012 --nu-post 0.003 --theta-scale 0.5 --significant-update-threshold 0.005 --failure-after-updates 1000 --failure-mode lrs --remap-method no_remap --output-dir results/mnist_lrs
+```
+
+The examples explicitly set the experiment parameters. Bare CLI defaults retain
+the old runner's settings: 25 filters, νpre=0.0001, νpost=0.01, evaluation theta
+scale 0.25 and significant-update threshold 0.01. Do not omit the explicit flags
+if you intend to reproduce your 100-filter, 0.005-threshold experiments.
+
+For a quick real-data pipeline check, use two cycles, five samples per split,
+two filters, and a separate output directory. This checks execution, not accuracy.
+Use `--train-only` to skip readout assignment and testing.
+
+## 5. Launch all hardware-failure comparisons
+
+The suite runs the Cartesian product of **none / LRS / HRS** and
+**no_remap / random / spread_stress**: nine campaigns per seed. They run
+sequentially to avoid CPU oversubscription. The no-failure controls still track
+wear and apply the requested routing method. All conditions start from the same
+initialization and use matched class/sample draws.
+
+```sh
+python -m synaptic_stress suite --output-dir results/nmnist_suite --seeds 0 -- --dataset nmnist --data-dir dataset --classes-per-cycle 5 --epochs 15 --train-limit 5000 --assign-limit 5000 --test-limit 4000 --n-filters 100 --time-steps 105 --nu-pre 0.012 --nu-post 0.003 --theta-scale 0.5 --significant-update-threshold 0.005 --failure-after-updates 1000 --threads 2
+```
+
+Suite options go before `--`; campaign options go after it. Add `--dry-run`
+before `--` to print commands without training. For fewer conditions, put
+`--modes lrs hrs --methods no_remap spread_stress` before `--`. Use
+`--seeds 0 1 2` for independent repetitions. No run directory is overwritten.
+A failed job stops the suite with an error rather than silently skipping it.
+
+For MNIST, change `--dataset nmnist` to `mnist`, use `--time-steps 250`, and point
+`--data-dir` to the image dataset directory. Five-class sampling works there too.
+
+## 6. Resume or stop at first failure
+
+`--epochs` is the **total target**, not an additional number of cycles:
+
+```sh
+python -m synaptic_stress run --resume results/nmnist_5class_lrs --epochs 30
+```
+
+Saved scientific settings are inherited and cannot be changed on resume.
+Runtime options such as threads/device/data location can change. Resume restores
+only physical wear/faults and rebuilds the SNN, as in the original lifecycle
+runner. Completed cycles remain intact; an interrupted final cycle is archived
+and restarted from the preceding completed state. At least one completed cycle
+is required; a run interrupted before its first checkpoint should be relaunched
+in a fresh output directory.
+
+For a suite, repeat its command with `--resume` before `--` and the desired total
+`--epochs` after `--`. Completed campaigns are skipped; unfinished campaigns are
+continued, and missing campaigns are started. Keep the same scientific settings.
+
+Add `--stop-on-failure` to finish and save the first cycle containing failures,
+then stop. This requires LRS/HRS; for a suite exclude `none` using `--modes lrs hrs`.
+To continue degradation afterward:
+
+```sh
+python -m synaptic_stress run --resume results/nmnist_5class_lrs --epochs 30 --no-stop-on-failure
+```
+
+## 7. Reports and outputs
+
+```sh
+python -m synaptic_stress report --runs results/nmnist_suite --output-dir results/comparison
+```
+
+Produces `comparison.png` (accuracy, failure fraction, mean wear),
+`stress_histograms.png` (physical synapses only), and `comparison.csv`.
+Pass several roots to `--runs`; optionally restrict to `--through-cycle 15`.
+The command also reads legacy MNIST lifecycle outputs.
+
+Each campaign contains `config.json`, `summary.json`, `summary.csv`, and cycle
+folders such as `01_nmnist/`. Each cycle includes:
+
+- `classes.json`, train/assign/test index arrays, configuration and metrics;
+- trained checkpoint, actual weights, connectivity and routing arrays;
+- cumulative/incremental significant updates, absolute changes and failure mask;
+- weight/stress heatmaps, histograms and the five- or ten-class confusion matrix;
+- `cycle_initialization.json`, recording the full reset and retained wear.
+
+N-MNIST additionally saves a filename manifest and checks it on resume. Keep data
+contents unchanged; the manifest checks file ordering/names, not content hashes.
+Large dense arrays and diagnostic figures can consume substantial disk space.
+`--max-plotted-neurons 100` limits figure panels without changing training.
+
+Optional utilities retained from the original repository:
+
+```sh
+python -m synaptic_stress snapshots --source results/nmnist_5class_lrs --output-dir results/snapshots --cycles 0 5 10 --failure-mode lrs
+python -m synaptic_stress branch --source results/nmnist_5class_lrs --destination results/nmnist_5class_hrs_branch --through-cycle 5 --target-cycles 30
+python -m synaptic_stress run --resume results/nmnist_5class_hrs_branch --epochs 30
+```
+
+Branching is allowed only for a fully fault-free LRS prefix. It copies physical
+history and changes future failure mode to HRS; prefix records remain historical
+LRS records. Snapshot export alone does not train or evaluate a network.
+
+## 8. Scientific behavior preserved
+
+Each cycle reinitializes healthy weights, adaptive thresholds and transient
+states, and rebuilds the readout. Only physical significant-update counters,
+cumulative absolute weight changes and permanent failures persist. The same
+initialization seed is reused each cycle. STDP uses soft-bounded conductances
+in `[w_min, 1]`, with no weight normalization. The model has independent local
+weights, not shared convolutional weights.
+
+A significant update means effective `abs(delta_weight) >= threshold` in one
+simulation step, before the fault jump. At the configured count, LRS pins the
+synapse to 1; HRS pins it to `w_min`. Failed devices stop updating. Fault jumps and
+reset/reinitialization programming are excluded from wear: these are algorithmic
+stress counts, not calibrated physical programming-pulse endurance.
+
+Remapping moves input routes, not physical wear arrays. Cycle one always uses
+identity routing. Later cycles use identity, random field/slot permutations, or
+activity-to-low-wear placement. Assignment and evaluation do not update weights
+or wear; adaptive theta is frozen and scaled for both, then restored.
+
+Changing the five-class task changes task difficulty too. Compare matched seeds
+and class schedules against no-failure controls rather than attributing every
+cycle-to-cycle accuracy change to hardware failures.
+
+## 9. Repository layout and migration
+
+| Path | Purpose |
+|---|---|
+| `synaptic_stress/model.py` | Original hardware-aware SNN and STDP/fault dynamics |
+| `synaptic_stress/data.py` | Datasets, event decoding and balanced class sampling |
+| `synaptic_stress/core.py` | Training, readout, evaluation and per-cycle figures |
+| `synaptic_stress/campaign.py` | Lifecycle orchestration, state and resume |
+| `synaptic_stress/suite.py` | Matched multi-condition launch |
+| `synaptic_stress/report.py` | Combined reports |
+| `synaptic_stress/branch.py`, `snapshots.py` | Physical-history utilities |
+| `tests/` | Synthetic regression and integration tests |
+
+The old `tests.train_test_sequence_hw_aware` command is now
+`python -m synaptic_stress run`. Generic comparison scripts are consolidated into
+`report`. Duplicate root wrappers, legacy normalized-model runners, EMNIST
+transfers/baselines/figures and duplicate snapshot preparation are removed.
+Existing independent-training MNIST lifecycle results can still be resumed;
+continuous-learning runs cannot. Existing result directories need not be moved.
+
+Unzip into a clean code directory and point it to your existing data/results.
+Overlaying this archive on the old tree would leave obsolete files behind.
