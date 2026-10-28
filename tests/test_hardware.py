@@ -48,7 +48,7 @@ class TestHardwareFailures(unittest.TestCase):
             net.stdp_step(x, torch.zeros_like(y))
 
     def test_fault_endpoints_permanent_and_counters_stop(self):
-        for mode, endpoint in (("lrs", 1.0), ("hrs", 0.1)):
+        for mode, endpoint in (("lrs", 1.0), ("hrs", 0.1), ("mrs", 0.55)):
             with self.subTest(mode=mode):
                 net = small_model(mode)
                 self.pair_update(net)
@@ -117,6 +117,26 @@ class TestHardwareFailures(unittest.TestCase):
             self.pair_update(net)
             self.assertTrue((net.significant_update_counts[net.connection_mask] == i).all())
             self.assertEqual(bool(net.failed_synapses.any()), i == 3)
+
+    def test_mrs_exact_threshold_and_fault_jump_excluded(self):
+        net = small_model("mrs")
+        net.failure_after_updates = 3
+        for count in (1, 2):
+            self.pair_update(net)
+            self.assertFalse(net.failed_synapses.any())
+            self.assertTrue((net.significant_update_counts[net.connection_mask] == count).all())
+        before = net.input_exc.weight.detach().clone()
+        history = net.cumulative_absolute_changes.clone()
+        expected = soft_clip_weights(before[net.connection_mask],
+                    torch.full_like(before[net.connection_mask], 0.4*np.exp(-1/20)),
+                    torch.zeros_like(before[net.connection_mask]), 0.1, 1.0)
+        self.pair_update(net)
+        self.assertTrue(net.failed_synapses[net.connection_mask].all())
+        self.assertTrue((net.input_exc.weight[net.connection_mask] == 0.55).all())
+        self.assertTrue((net.significant_update_counts[net.connection_mask] == 3).all())
+        self.assertTrue(torch.allclose(
+            (net.cumulative_absolute_changes-history)[net.connection_mask].float(),
+            (expected-before[net.connection_mask]).abs()))
 
     def test_routing_pairs_only_assigned_sources(self):
         net = small_model()
@@ -187,7 +207,7 @@ class TestBalancedSampling(unittest.TestCase):
                                               np.sort(fields[source]))
 
     def test_full_lifecycle_reset_preserves_only_device_history(self):
-        for mode in ("none", "lrs", "hrs"):
+        for mode in ("none", "lrs", "hrs", "mrs"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as folder:
                 args = campaign.parse_args([
                     "--output-dir", folder, "--crop-size", "4", "--kernel-size", "2",
@@ -213,7 +233,7 @@ class TestBalancedSampling(unittest.TestCase):
                 for name in ("significant_update_counts", "cumulative_absolute_changes", "failed_synapses"):
                     self.assertTrue(torch.equal(getattr(renewed, name), getattr(original, name)))
                 if mode != "none":
-                    endpoint = 1.0 if mode == "lrs" else args.w_min
+                    endpoint = {"lrs": 1.0, "hrs": args.w_min, "mrs": (1.0 + args.w_min) / 2}[mode]
                     self.assertTrue((renewed.input_exc.weight[renewed.failed_synapses] == endpoint).all())
                 self.assertTrue((renewed.input_exc.weight[~renewed.connection_mask] == 0).all())
 
@@ -241,7 +261,10 @@ class TestBalancedSampling(unittest.TestCase):
                 campaign.main(["--resume", str(root), "--epochs", "2", "--no-stop-on-failure"])
                 self.assertTrue((root / "02_mnist" / "metrics.json").exists())
 
-    def test_resume_matches_uninterrupted_campaign(self):
+    def test_mrs_resume_matches_uninterrupted_campaign(self):
+        self.test_resume_matches_uninterrupted_campaign(mode="mrs")
+
+    def test_resume_matches_uninterrupted_campaign(self, mode="lrs"):
         with tempfile.TemporaryDirectory() as folder:
             whole = Path(folder) / "whole"
             split = Path(folder) / "split"
@@ -250,7 +273,7 @@ class TestBalancedSampling(unittest.TestCase):
                       "--assign-limit", "20", "--test-limit", "20", "--threads", "1",
                       "--exc-threshold", "-64.9", "--max-rate-hz", "1000",
                       "--max-retries", "0", "--max-plotted-neurons", "4",
-                      "--failure-mode", "lrs", "--failure-after-updates", "1",
+                      "--failure-mode", mode, "--failure-after-updates", "1",
                       "--significant-update-threshold", "0.000001",
                       "--remap-method", "spread_stress"]
             with patch.object(campaign.core, "make_datasets",
@@ -274,7 +297,7 @@ class TestBalancedSampling(unittest.TestCase):
 
     def test_two_epoch_campaign_all_modes(self):
         # Synthetic data validates the pipeline and artifacts, not MNIST accuracy.
-        for mode in ("none", "lrs", "hrs"):
+        for mode in ("none", "lrs", "hrs", "mrs"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as folder:
                 root = Path(folder) / "run"
                 with patch.object(campaign.core, "make_datasets",
@@ -313,7 +336,7 @@ class TestBalancedSampling(unittest.TestCase):
                         failed = np.load(stage / "failed_synapses.npy")
                         self.assertTrue(failed.any())
                         weights = np.load(stage / "weights.npy")
-                        endpoint = 1.0 if mode == "lrs" else 0.01
+                        endpoint = {"lrs": 1.0, "hrs": 0.01, "mrs": 0.505}[mode]
                         self.assertTrue((weights[failed] == endpoint).all())
                         self.assertTrue((counts[failed] == 1).all())
 

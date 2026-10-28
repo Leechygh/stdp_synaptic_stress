@@ -68,7 +68,7 @@ def parse_args(argv=None):
     p.add_argument("--theta-scale", type=float, default=0.25)
     p.add_argument("--max-retries", type=int, default=2)
     p.add_argument("--significant-update-threshold", type=float, default=0.01)
-    p.add_argument("--failure-mode", choices=("none", "lrs", "hrs"), default="lrs")
+    p.add_argument("--failure-mode", choices=("none", "lrs", "hrs", "mrs"), default="lrs")
     p.add_argument("--failure-after-updates", type=int, default=1000)
     p.add_argument("--remap-method", choices=("no_remap", "random", "spread_stress"), default="no_remap")
     p.add_argument("--stress-save-every", type=int, default=0)
@@ -136,7 +136,7 @@ def parse_args(argv=None):
     if not 0 <= args.w_min <= 1 or not math.isfinite(args.w_min):
         p.error("--w-min must lie in [0,1]")
     if args.stop_on_failure and args.failure_mode == "none":
-        p.error("--stop-on-failure requires --failure-mode lrs or hrs")
+        p.error("--stop-on-failure requires --failure-mode lrs, hrs or mrs")
     if args.output_dir is None:
         args.output_dir = Path("results/hw_failure") / args.failure_mode / args.remap_method
     if args.resume is None and args.output_dir.exists() and any(args.output_dir.iterdir()):
@@ -223,6 +223,7 @@ def restore_physical_history(network, stage):
     for name, values in arrays.items():
         target = getattr(network, name)
         target.copy_(torch.as_tensor(values, dtype=target.dtype, device=target.device))
+    network.enforce_failures()
 
 
 def atomic_json(path, value):
@@ -329,12 +330,10 @@ def fresh_lifecycle_network(args, device, previous=None):
                 getattr(network, name).copy_(getattr(previous, name))
             # Failed devices cannot be reprogrammed during the fresh initialization.
             failed = network.failed_synapses & network.connection_mask
-            if args.failure_mode == "lrs":
-                network.input_exc.weight[failed] = 1.0
-            elif args.failure_mode == "hrs":
-                network.input_exc.weight[failed] = args.w_min
+            if args.failure_mode != "none":
+                network.enforce_failures()
             elif bool(failed.any()):
-                raise ValueError("Retained faults require an LRS or HRS failure mode")
+                raise ValueError("Retained faults require an LRS, HRS or MRS failure mode")
     network.reset_state()
     return network
 

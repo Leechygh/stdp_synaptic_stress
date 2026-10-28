@@ -229,8 +229,8 @@ class LocalDiehlAndCookConductanceSJ(nn.Module):
         self.tau_trace = float(tau_trace)
         if not math.isfinite(significant_update_threshold) or significant_update_threshold <= 0:
             raise ValueError("significant_update_threshold must be finite and positive")
-        if failure_mode not in ("none", "lrs", "hrs"):
-            raise ValueError("failure_mode must be none, lrs or hrs")
+        if failure_mode not in ("none", "lrs", "hrs", "mrs"):
+            raise ValueError("failure_mode must be none, lrs, hrs or mrs")
         if failure_after_updates <= 0 or int(failure_after_updates) != failure_after_updates:
             raise ValueError("failure_after_updates must be a positive integer")
         self.significant_update_threshold = float(significant_update_threshold)
@@ -309,11 +309,22 @@ class LocalDiehlAndCookConductanceSJ(nn.Module):
         self._identity_routes = torch.equal(self.input_routes, self.connected_input_indices)
         self.enforce_failures()
 
+    @property
+    def failure_weight(self) -> float:
+        """Stuck weight in conductance units; MRS is the arithmetic weight midpoint."""
+        if self.failure_mode == "lrs":
+            return self.w_max
+        if self.failure_mode == "hrs":
+            return self.w_min
+        if self.failure_mode == "mrs":
+            return (self.w_min + self.w_max) / 2.0
+        raise ValueError("No stuck weight for failure_mode='none'")
+
     @torch.no_grad()
     def enforce_failures(self) -> None:
-        """Restore permanent physical conductance endpoints after a load/edit."""
+        """Restore permanent physical stuck conductances after a load/edit."""
         if self.failure_mode != "none":
-            value = self.w_max if self.failure_mode == "lrs" else self.w_min
+            value = self.failure_weight
             self.input_exc.weight.masked_fill_(self.failed_synapses & self.connection_mask, value)
 
     def _ensure_sequence_state(self, x: Tensor) -> None:
@@ -376,7 +387,7 @@ class LocalDiehlAndCookConductanceSJ(nn.Module):
             if self.failure_mode != "none":
                 failed = self.significant_update_counts[post, pre] >= self.failure_after_updates
                 self.failed_synapses[post[failed], pre[failed]] = True
-                w[post[failed], pre[failed]] = self.w_max if self.failure_mode == "lrs" else self.w_min
+                w[post[failed], pre[failed]] = self.failure_weight
         finally:
             # Advance traces even when an early return skips weight updates.
             self.pre_trace.add_(x_spike)

@@ -229,3 +229,45 @@ continuous-learning runs cannot. Existing result directories need not be moved.
 
 Unzip into a clean code directory and point it to your existing data/results.
 Overlaying this archive on the old tree would leave obsolete files behind.
+
+## Midpoint stuck failure (MRS)
+
+`--failure-mode mrs` freezes each failed physical synapse at
+`(w_min + w_max) / 2`. With the experiment bounds `[0.01, 1]`, this is **0.505**.
+This follows the arithmetic midpoint of the synaptic weight / normalized
+conductance, not the arithmetic midpoint of electrical resistance.
+
+Failure triggers at the same significant-update count as LRS/HRS. Failed weights
+remain pinned during learning, inference, input remapping, full lifecycle resets
+and resume. Their wear counters stop increasing. The failure jump remains
+excluded from the significant-update and cumulative absolute-change counters.
+
+Start fresh MRS campaigns; do not resume an LRS/HRS campaign as MRS. From the
+repository root, run these in separate terminals (or tmux sessions on SSH):
+
+```bash
+bash run_mrs_30.sh no_remap
+bash run_mrs_30.sh spread_stress
+```
+
+The launcher uses MNIST, five random classes per cycle, seed 0, 30 cycles,
+10k train / 5k assign / 4k test, 100 filters, 20-pixel crop, kernel 12, stride 4,
+250 time steps, 60 Hz, nu_pre=0.012, nu_post=0.003, evaluation theta scale 0.5,
+w_min=0.01, significant-update threshold 0.005 and failure after 500 significant
+updates. CPU, two threads. Other defaults match the previous LRS/HRS commands.
+Output is `stress_5class/mrs/mnist_5class_mrs500_<method>_30cycles`.
+
+Continue an interrupted campaign with its existing output directory:
+
+```bash
+python -m synaptic_stress run --resume stress_5class/mrs/mnist_5class_mrs500_no_remap_30cycles --epochs 30 --no-stop-on-failure
+```
+
+Generic `report` and `snapshots --failure-mode mrs` support the new mode.
+The suite accepts `--modes mrs`; its default modes remain none/LRS/HRS.
+The separately distributed `plot_all_stress_results.py` targets HRS/LRS only;
+use the generic report to include MRS:
+
+```bash
+python -m synaptic_stress report --runs stress_5class/mrs --output-dir stress_5class/mrs/comparison
+```

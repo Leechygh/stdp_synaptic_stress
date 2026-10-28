@@ -10,7 +10,7 @@ import shlex
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--output-dir', type=Path, required=True)
-    p.add_argument('--modes', nargs='+', choices=['none', 'lrs', 'hrs'], default=['none', 'lrs', 'hrs'])
+    p.add_argument('--modes', nargs='+', choices=['none', 'lrs', 'hrs', 'mrs'], default=['none', 'lrs', 'hrs'])
     p.add_argument('--methods', nargs='+', choices=['no_remap', 'random', 'spread_stress'], default=['no_remap', 'random', 'spread_stress'])
     p.add_argument('--seeds', type=int, nargs='+', default=[0])
     p.add_argument('--resume', action='store_true')

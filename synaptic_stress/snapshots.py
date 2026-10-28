@@ -54,7 +54,7 @@ def main():
     ap.add_argument('--source', type=Path, required=True)
     ap.add_argument('--output-dir', type=Path, required=True)
     ap.add_argument('--cycles', type=int, nargs='+', default=[0,10,20,30,40,50,60])
-    ap.add_argument('--failure-mode', choices=['lrs','hrs'], default='lrs')
+    ap.add_argument('--failure-mode', choices=['lrs','hrs','mrs'], default='lrs')
     args=ap.parse_args()
     src=args.source.expanduser().resolve()
     out=args.output_dir.expanduser().resolve()
