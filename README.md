@@ -271,6 +271,7 @@ use the generic report to include MRS:
 ```bash
 python -m synaptic_stress report --runs stress_5class/mrs --output-dir stress_5class/mrs/comparison
 ```
+<<<<<<< HEAD
 
 ## Spread stress until the first failure
 
@@ -339,3 +340,5 @@ seeds/configuration and cycle range for all three strategies.
 
 Regression tests (no dataset or PyTorch needed):
 `python3 -m unittest tests.test_stop_remap -v`.
+=======
+>>>>>>> 0940b034bd90487f6f75f7afceaca922c56fb63b
