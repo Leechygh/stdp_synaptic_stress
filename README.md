@@ -271,7 +271,6 @@ use the generic report to include MRS:
 ```bash
 python -m synaptic_stress report --runs stress_5class/mrs --output-dir stress_5class/mrs/comparison
 ```
-<<<<<<< HEAD
 
 ## Spread stress until the first failure
 
@@ -340,5 +339,38 @@ seeds/configuration and cycle range for all three strategies.
 
 Regression tests (no dataset or PyTorch needed):
 `python3 -m unittest tests.test_stop_remap -v`.
-=======
->>>>>>> 0940b034bd90487f6f75f7afceaca922c56fb63b
+
+### Branch from just the last fault-free cycle folder (limited disk space)
+
+You can pass a single saved cycle folder directly to `--source`. No parent
+`summary.json`, root `config.json`, or earlier cycle folders are needed for MNIST.
+The cycle folder must contain its own `config.json`, `metrics.json`,
+`local_diehl_cook_conductance.pth`, `connection_mask.npy`, `failed_synapses.npy`,
+`cumulative_significant_updates.npy`, and `cumulative_absolute_changes.npy`.
+Only these files are copied into the new branch; diagnostic plots are omitted.
+The original folder is left intact.
+
+Example if your last fault-free checkpoint is cycle 12:
+
+```bash
+python3 -m synaptic_stress branch-stop-remap \
+  --source stress_5class/lrs/spread_stress/12_mnist \
+  --destination stress_5class/lrs/spread_until_failure \
+  --target-cycles 30
+python3 -m synaptic_stress run \
+  --resume stress_5class/lrs/spread_until_failure \
+  --epochs 30 --threads 2 --device cpu
+```
+
+Replace the source with your actual saved folder; its name can differ because
+its cycle number is read from the metadata. This example trains cycles 13–30,
+using their original cycle-dependent seeds and class/sample selection. It keeps
+spreading stress until the first failure cycle completes, then uses identity
+routing. Subsequent resumes also retain the original cycle numbering. Plots begin
+at the imported cycle; missing earlier results are not fabricated.
+
+Single-folder imports must be fault-free: one failed checkpoint alone cannot
+establish whether previous cycles had already failed and remapped again.
+For N-MNIST only, also retain the original `dataset_manifest.json` inside or beside
+the cycle folder to verify event-file ordering. If the dataset location differs
+on the SSH machine, pass `--data-dir YOUR_DATASET_PATH` to `run --resume`.

@@ -101,6 +101,68 @@ class StopRemapTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 create_branch(src, src, 30)
 
+    def single_source(self, root, mode='lrs'):
+        src = self.source(root, mode, failures=False)
+        cfg = json.loads((src / 'config.json').read_text())
+        cfg.update(epoch=3, dataset='mnist')
+        stage = src / '03_mnist'
+        (stage / 'config.json').write_text(json.dumps(cfg))
+        # Simulate retaining only one folder, with an arbitrary local name.
+        isolated = root / 'last_fault_free'
+        stage.rename(isolated)
+        import shutil
+        shutil.rmtree(src)
+        return isolated
+
+    def test_single_cycle_branch_and_repeated_resume_history(self):
+        from synaptic_stress.history import resume_history
+        import shutil
+        for mode in ('lrs', 'mrs'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                src = self.single_source(root, mode)
+                dst = root / 'branch'
+                create_branch(src, dst, 30)
+                rows, stage, incomplete = resume_history(dst)
+                self.assertEqual([r['epoch'] for r in rows], [3])
+                self.assertEqual(rows[-1]['epoch'] + 1, 4)
+                self.assertEqual(stage.name, '03_mnist')
+                self.assertFalse(incomplete)
+                # Simulate a completed continuation and another resume.
+                shutil.copytree(stage, dst / '04_mnist')
+                row = dict(rows[0], epoch=4)
+                (dst / '04_mnist/metrics.json').write_text(json.dumps(row))
+                (dst / 'summary.json').write_text(json.dumps(rows + [row]))
+                rows, _, _ = resume_history(dst)
+                self.assertEqual([r['epoch'] for r in rows], [3, 4])
+                self.assertEqual(rows[-1]['epoch'] + 1, 5)
+                (dst / '05_mnist').mkdir()
+                _, _, incomplete = resume_history(dst)
+                self.assertEqual([p.name for p in incomplete], ['05_mnist'])
+
+    def test_single_cycle_rejects_failed_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = self.single_source(root)
+            p = src / 'metrics.json'
+            row = json.loads(p.read_text())
+            row['cumulative_failed_synapses'] = 1
+            p.write_text(json.dumps(row))
+            with self.assertRaisesRegex(ValueError, 'must be fault-free'):
+                create_branch(src, root / 'branch', 30)
+            self.assertFalse((root / 'branch').exists())
+
+    def test_missing_prefix_requires_explicit_provenance(self):
+        from synaptic_stress.history import resume_history
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = self.single_source(root)
+            dst = root / 'branch'
+            create_branch(src, dst, 30)
+            (dst / 'branch_provenance.json').unlink()
+            with self.assertRaisesRegex(ValueError, 'Non-contiguous'):
+                resume_history(dst)
+
 
 if __name__ == '__main__':
     unittest.main()
