@@ -229,3 +229,113 @@ continuous-learning runs cannot. Existing result directories need not be moved.
 
 Unzip into a clean code directory and point it to your existing data/results.
 Overlaying this archive on the old tree would leave obsolete files behind.
+
+## Midpoint stuck failure (MRS)
+
+`--failure-mode mrs` freezes each failed physical synapse at
+`(w_min + w_max) / 2`. With the experiment bounds `[0.01, 1]`, this is **0.505**.
+This follows the arithmetic midpoint of the synaptic weight / normalized
+conductance, not the arithmetic midpoint of electrical resistance.
+
+Failure triggers at the same significant-update count as LRS/HRS. Failed weights
+remain pinned during learning, inference, input remapping, full lifecycle resets
+and resume. Their wear counters stop increasing. The failure jump remains
+excluded from the significant-update and cumulative absolute-change counters.
+
+Start fresh MRS campaigns; do not resume an LRS/HRS campaign as MRS. From the
+repository root, run these in separate terminals (or tmux sessions on SSH):
+
+```bash
+bash run_mrs_30.sh no_remap
+bash run_mrs_30.sh spread_stress
+```
+
+The launcher uses MNIST, five random classes per cycle, seed 0, 30 cycles,
+10k train / 5k assign / 4k test, 100 filters, 20-pixel crop, kernel 12, stride 4,
+250 time steps, 60 Hz, nu_pre=0.012, nu_post=0.003, evaluation theta scale 0.5,
+w_min=0.01, significant-update threshold 0.005 and failure after 500 significant
+updates. CPU, two threads. Other defaults match the previous LRS/HRS commands.
+Output is `stress_5class/mrs/mnist_5class_mrs500_<method>_30cycles`.
+
+Continue an interrupted campaign with its existing output directory:
+
+```bash
+python -m synaptic_stress run --resume stress_5class/mrs/mnist_5class_mrs500_no_remap_30cycles --epochs 30 --no-stop-on-failure
+```
+
+Generic `report` and `snapshots --failure-mode mrs` support the new mode.
+The suite accepts `--modes mrs`; its default modes remain none/LRS/HRS.
+The separately distributed `plot_all_stress_results.py` targets HRS/LRS only;
+use the generic report to include MRS:
+
+```bash
+python -m synaptic_stress report --runs stress_5class/mrs --output-dir stress_5class/mrs/comparison
+```
+
+## Spread stress until the first failure
+
+`--remap-method spread_until_failure` uses identity routing in cycle 1,
+`spread_stress` in subsequent fault-free cycles, and permanently switches to
+`no_remap` (identity routing) starting with the cycle **after the first failure**.
+The first failure cycle completes with its existing routing: this repository
+only changes routing at cycle boundaries, never during training.
+
+This is an independent-life-cycle experiment. Each cycle resets healthy weights,
+adaptation and readout; physical wear and permanent failures persist. Stopping
+remapping means returning to identity routing, **not freezing the last permutation**.
+There is no mid-cycle checkpoint resume. Thus the experiment measures the effect
+of the inherited physical wear distribution, not continued learning of a trained
+weight matrix. An improvement for LRS/MRS is a hypothesis to test.
+
+### Reuse existing spread-stress runs
+
+Run from the repository root. Replace `SOURCE_LRS` and `SOURCE_MRS` below with
+your actual spread-stress run directories (each contains `config.json` and
+`summary.json`). The destination must not exist. The commands inherit all source
+settings, including class selection, seeds, STDP rates, thresholds and sample sizes.
+`--target-cycles 30` is the total number of cycles, including the copied prefix.
+
+```bash
+python3 -m synaptic_stress branch-stop-remap \
+  --source SOURCE_LRS \
+  --destination stress_5class/lrs/spread_until_failure \
+  --target-cycles 30
+python3 -m synaptic_stress run \
+  --resume stress_5class/lrs/spread_until_failure --epochs 30 --threads 2 --device cpu
+
+python3 -m synaptic_stress branch-stop-remap \
+  --source SOURCE_MRS \
+  --destination stress_5class/mrs/spread_until_failure \
+  --target-cycles 30
+python3 -m synaptic_stress run \
+  --resume stress_5class/mrs/spread_until_failure --epochs 30 --threads 2 --device cpu
+```
+
+The branch command automatically copies through the first cycle with failures.
+That cycle is identical under both strategies, so it can be reused too. Later
+source cycles are excluded because they remapped again. If no failures are saved,
+it copies all completed cycles and continues spread stress until a failure occurs.
+Use `--through-cycle N` to choose an earlier prefix if desired; a prefix after the
+first failure is rejected. The target must exceed the inherited prefix length.
+Original results are unchanged. Prefix metrics remain historical records.
+
+For a fresh run, use your normal `run` command with
+`--remap-method spread_until_failure` and a new output directory. Do not use
+`--stop-on-failure` if you want to study degradation after the switch.
+Each new cycle writes `remap_policy.json` and prints the strategy, effective
+routing and number of inherited failures. The effective method is also recorded
+in cycle metrics. Resume infers the stopped state from the permanent failure mask.
+
+Compare the original no-remap, continuous spread-stress and hybrid runs:
+
+```bash
+python3 -m synaptic_stress report \
+  --runs SOURCE_NO_REMAP SOURCE_SPREAD stress_5class/lrs/spread_until_failure \
+  --output-dir stress_5class/lrs/hybrid_comparison --through-cycle 30
+```
+
+Repeat for MRS. Outputs are PNG plots plus a combined CSV. Use the same source
+seeds/configuration and cycle range for all three strategies.
+
+Regression tests (no dataset or PyTorch needed):
+`python3 -m unittest tests.test_stop_remap -v`.

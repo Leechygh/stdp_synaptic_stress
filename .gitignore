@@ -1,17 +1,73 @@
-# Data and experimental output
-dataset/
-datasets/
-results/
-*.pth
-*.pt
-*.ckpt
-
-# Python, editors and environments
+# Python
 __pycache__/
 *.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+build/
+dist/
+
+# Virtual environments
 .venv/
 venv/
+env/
+sjbench/
+
+# Datasets and caches
+dataset/
+datasets/
+data/
+event_cache/
+
+# Experiment results (HRS, LRS and MRS)
+results/
+stress_5class/
+stress_5class_*/
+all_plots/
+comparison/
+accuracy_difference/
+interrupted_cycles/
+
+# Checkpoints and generated numerical arrays
+*.pt
+*.pth
+*.ckpt
+*.npy
+*.npz
+
+# Generated figures
+*.png
+*.pdf
+*.svg
+*.jpg
+*.jpeg
+
+# Keep documentation illustrations
+!docs/**/*.png
+!docs/**/*.pdf
+!docs/**/*.svg
+!docs/**/*.jpg
+!docs/**/*.jpeg
+
+# Logs and temporary files
+*.log
+*.tmp
+*.bak
+nohup.out
+
+# Notebook checkpoints
+.ipynb_checkpoints/
+
+# Editors and operating systems
 .vscode/
 .idea/
 .DS_Store
 Thumbs.db
+*~
+
+# Legacy experiment outputs
+estimation_results/
+remapping_results/

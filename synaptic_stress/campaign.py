@@ -23,6 +23,7 @@ from torch.utils.data import DataLoader, Subset
 
 from .model import LocalDiehlAndCookConductanceSJ
 from . import core
+from .remap_policy import effective_remap_method
 from .data import balanced_indices, cycle_classes
 
 
@@ -68,9 +69,9 @@ def parse_args(argv=None):
     p.add_argument("--theta-scale", type=float, default=0.25)
     p.add_argument("--max-retries", type=int, default=2)
     p.add_argument("--significant-update-threshold", type=float, default=0.01)
-    p.add_argument("--failure-mode", choices=("none", "lrs", "hrs"), default="lrs")
+    p.add_argument("--failure-mode", choices=("none", "lrs", "hrs", "mrs"), default="lrs")
     p.add_argument("--failure-after-updates", type=int, default=1000)
-    p.add_argument("--remap-method", choices=("no_remap", "random", "spread_stress"), default="no_remap")
+    p.add_argument("--remap-method", choices=("no_remap", "random", "spread_stress", "spread_until_failure"), default="no_remap")
     p.add_argument("--stress-save-every", type=int, default=0)
     p.add_argument("--max-plotted-neurons", type=int, default=400)
     p.add_argument("--seed", type=int, default=0)
@@ -136,7 +137,7 @@ def parse_args(argv=None):
     if not 0 <= args.w_min <= 1 or not math.isfinite(args.w_min):
         p.error("--w-min must lie in [0,1]")
     if args.stop_on_failure and args.failure_mode == "none":
-        p.error("--stop-on-failure requires --failure-mode lrs or hrs")
+        p.error("--stop-on-failure requires --failure-mode lrs, hrs or mrs")
     if args.output_dir is None:
         args.output_dir = Path("results/hw_failure") / args.failure_mode / args.remap_method
     if args.resume is None and args.output_dir.exists() and any(args.output_dir.iterdir()):
@@ -223,6 +224,7 @@ def restore_physical_history(network, stage):
     for name, values in arrays.items():
         target = getattr(network, name)
         target.copy_(torch.as_tensor(values, dtype=target.dtype, device=target.device))
+    network.enforce_failures()
 
 
 def atomic_json(path, value):
@@ -329,12 +331,10 @@ def fresh_lifecycle_network(args, device, previous=None):
                 getattr(network, name).copy_(getattr(previous, name))
             # Failed devices cannot be reprogrammed during the fresh initialization.
             failed = network.failed_synapses & network.connection_mask
-            if args.failure_mode == "lrs":
-                network.input_exc.weight[failed] = 1.0
-            elif args.failure_mode == "hrs":
-                network.input_exc.weight[failed] = args.w_min
+            if args.failure_mode != "none":
+                network.enforce_failures()
             elif bool(failed.any()):
-                raise ValueError("Retained faults require an LRS or HRS failure mode")
+                raise ValueError("Retained faults require an LRS, HRS or MRS failure mode")
     network.reset_state()
     return network
 
@@ -436,9 +436,16 @@ def main(argv=None):
         for name, ids in sampled_splits:
             np.save(stage / f"{name}_indices.npy", ids)
         # First epoch identity for matched initialization across remapping strategies.
-        routing = local_routing(network, train, train_ids,
-                                "no_remap" if epoch == 1 else args.remap_method,
-                                args.seed + epoch)
+        failed_at_start = int(network.failed_synapses[network.connection_mask].sum())
+        effective_method = effective_remap_method(args.remap_method, epoch, failed_at_start)
+        print(f"[ROUTING] cycle {epoch}: strategy={args.remap_method}, "
+              f"effective={effective_method}, retained failures={failed_at_start}")
+        atomic_json(stage / "remap_policy.json", {
+            "strategy": args.remap_method, "effective_method": effective_method,
+            "failed_at_start": failed_at_start,
+            "remapping_stopped": args.remap_method == "spread_until_failure" and failed_at_start > 0,
+        })
+        routing = local_routing(network, train, train_ids, effective_method, args.seed + epoch)
         network.set_input_routes(routing["input_routes"])
         for name, array in routing.items():
             np.save(stage / f"{name}.npy", array)
@@ -472,6 +479,7 @@ def main(argv=None):
         if args.train_only:
             row = {**history[0], "stage": epoch, "dataset": args.dataset, "train_only": True, "selected_classes": selected_classes.tolist(),
                    "accuracy": None, "evaluation_performed": False,
+                   "remap_method": "identity" if epoch == 1 else effective_method,
                    "failure_mode": args.failure_mode,
                    "significant_update_threshold": args.significant_update_threshold,
                    "failure_after_updates": args.failure_after_updates,
@@ -528,7 +536,7 @@ def main(argv=None):
             network.reset_state()
         result = eval_metrics["soft_2gram"]
         row = {"stage": epoch, "epoch": epoch, "round": epoch, "dataset": args.dataset,
-               "remap_method": "identity" if epoch == 1 else args.remap_method,
+               "remap_method": "identity" if epoch == 1 else effective_method,
                "failure_mode": args.failure_mode, "failure_after_updates": args.failure_after_updates,
                "accuracy": result["accuracy"], "balanced_accuracy": result["balanced_accuracy"],
                "macro_f1": result["macro_f1"], "correct": result["correct"], "tested": result["tested"],
