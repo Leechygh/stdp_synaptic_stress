@@ -199,6 +199,7 @@ class LocalDiehlAndCookConductanceSJ(nn.Module):
         significant_update_threshold: float = 0.01,
         failure_mode: str = "none",
         failure_after_updates: int = 1000,
+        connectivity: str = "local",
     ) -> None:
         super().__init__()
         self.input_shape = tuple(map(int, input_shape))
@@ -206,9 +207,19 @@ class LocalDiehlAndCookConductanceSJ(nn.Module):
         self.kernel_size = int(kernel_size)
         self.stride = int(stride)
         self.n_filters = int(n_filters)
-        mask, patch_ids, patch_coordinates = build_local_mask(
-            self.input_shape, self.kernel_size, self.stride, self.n_filters
-        )
+        self.architecture = connectivity
+        if connectivity == "diehl_cook":
+            if self.n_filters <= 0 or min(self.input_shape) <= 0:
+                raise ValueError("Input dimensions and hidden neuron count must be positive")
+            mask = torch.ones(self.n_filters, self.n_input, dtype=torch.bool)
+            patch_ids = torch.zeros(self.n_filters, dtype=torch.long)
+            patch_coordinates = torch.zeros((1, 2), dtype=torch.long)
+        elif connectivity == "local":
+            mask, patch_ids, patch_coordinates = build_local_mask(
+                self.input_shape, self.kernel_size, self.stride, self.n_filters
+            )
+        else:
+            raise ValueError("connectivity must be local or diehl_cook")
         self.n_locations = int(patch_coordinates.shape[0])
         self.n_neurons = self.n_locations * self.n_filters
         self.dt = float(dt)
@@ -291,16 +302,21 @@ class LocalDiehlAndCookConductanceSJ(nn.Module):
     def set_input_routes(self, routes: Tensor) -> None:
         """Assign source pixels to physical RF slots without moving device wear.
 
-        Accept [locations, kernel_size**2] or [neurons, kernel_size**2].
+        Accept [locations, slots_per_neuron] or [neurons, slots_per_neuron].
+        Fully connected rows must each contain every input exactly once.
         Assignment, testing and STDP all use the same routes.
         """
         routes = torch.as_tensor(routes, dtype=torch.long, device=self.input_routes.device)
-        if routes.shape == (self.n_locations, self.kernel_size ** 2):
+        if routes.shape == (self.n_locations, self.input_routes.shape[1]):
             routes = routes.repeat_interleave(self.n_filters, dim=0)
         if routes.shape != self.input_routes.shape:
             raise ValueError(f"Expected routes {tuple(self.input_routes.shape)}, got {tuple(routes.shape)}")
         if bool(((routes < 0) | (routes >= self.n_input)).any()):
             raise ValueError("Input routes contain an invalid source pixel")
+        if self.architecture == "diehl_cook":
+            expected = torch.arange(self.n_input, device=routes.device).expand_as(routes)
+            if not torch.equal(routes.sort(dim=1).values, expected):
+                raise ValueError("Fully connected routes must be a permutation of all inputs per neuron")
         self.input_routes.copy_(routes)
         self._identity_routes = torch.equal(self.input_routes, self.connected_input_indices)
         self.reset_state()
@@ -458,6 +474,22 @@ class LocalDiehlAndCookConductanceSJ(nn.Module):
     @torch.no_grad()
     def reset_adaptation(self) -> None:
         self.exc_neurons.reset_adaptation()
+
+
+class DiehlAndCookConductanceSJ(LocalDiehlAndCookConductanceSJ):
+    """Fully connected variant sharing the local model's exact learning/dynamics.
+
+    All hidden neurons compete in one WTA/inhibitory group. No neuron-level
+    normalization is introduced. Physical devices remain indexed [post, slot].
+    """
+
+    def __init__(self, input_shape=(20, 20), *, n_hidden=400, **kwargs):
+        if isinstance(n_hidden, bool) or int(n_hidden) != n_hidden or n_hidden <= 0:
+            raise ValueError("n_hidden must be a positive integer")
+        super().__init__(input_shape=input_shape, kernel_size=input_shape[0],
+                         stride=1, n_filters=int(n_hidden),
+                         connectivity="diehl_cook", **kwargs)
+        self.n_hidden = self.n_neurons
 
 
 def poisson_encode(

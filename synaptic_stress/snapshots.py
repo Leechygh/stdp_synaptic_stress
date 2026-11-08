@@ -17,6 +17,7 @@ CHECKPOINT_FILES = {
 }
 OPTIONAL_FILES = {
     'cumulative_absolute_changes': 'cumulative_absolute_changes.npy',
+    'reference_synapse_wear': 'reference_synapse_wear.npy',
     'reference_field_wear': 'reference_field_wear.npy',
     'physical_field_pixels': 'physical_field_pixels.npy',
     'field_assignment': 'field_assignment.npy',
@@ -81,7 +82,7 @@ def main():
                 'failed_synapses': np.zeros_like(cm, dtype=bool),
                 'cumulative_significant_updates': np.zeros_like(template['cumulative_significant_updates']),
             }
-            for k in ('cumulative_absolute_changes','reference_field_wear'):
+            for k in ('cumulative_absolute_changes','reference_field_wear','reference_synapse_wear'):
                 if k in template: arrays[k]=np.zeros_like(template[k])
             for k in ('physical_field_pixels','field_assignment','input_routes'):
                 if k in template: arrays[k]=template[k].copy()

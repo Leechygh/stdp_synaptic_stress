@@ -97,7 +97,7 @@ def train_unsupervised(network, train_loader, args, device):
         epoch_start = network.significant_update_counts.clone()
         failures_at_start = int(network.failed_synapses[physical].sum())
         total_spikes = examples = active_neurons = silent_samples = 0
-        progress = tqdm(train_loader, desc=f"Local STDP {epoch}/{args.epochs}")
+        progress = tqdm(train_loader, desc=f"STDP {epoch}/{args.epochs}")
         for image, _ in progress:
             output = network(encode(image, args, device), learn=True)
             sample_spikes = int(output["Ae"].sum().item())

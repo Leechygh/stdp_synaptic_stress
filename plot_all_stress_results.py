@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Plot four hardware-stress runs under ROOT/hrs and ROOT/lrs.
+"""Plot hardware-stress runs under ROOT/{hrs,lrs,mrs}.
+Includes optional spread_until_failure runs; differences use paired epochs only.
 Requires numpy and matplotlib. Accuracies in summary.json must be fractions.
 Run: python plot_all_stress_results.py --root /home/friell/Bureau/stdp_synaptic_stress/stress_5class
 Use --show on a desktop to open figures; SSH works without a display.
@@ -12,7 +13,6 @@ import numpy as np
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
-from matplotlib.patches import Patch
 from matplotlib.ticker import MaxNLocator
 
 
@@ -20,7 +20,7 @@ def read_json(path):
     return json.loads(path.read_text(encoding='utf-8'))
 
 
-def discover(root, method):
+def discover(root, method, optional=False):
     candidates = []
     for summary in sorted(root.rglob('summary.json')):
         if 'interrupted_cycles' in summary.parts:
@@ -29,9 +29,11 @@ def discover(root, method):
         cfg = read_json(config) if config.exists() else {}
         if cfg.get('remap_method', '') == method or (not cfg.get('remap_method') and method in str(summary.parent)):
             candidates.append(summary.parent)
+    if not candidates and optional:
+        return None
     if len(candidates) != 1:
         raise ValueError(f'Expected one {method} run under {root}; found {len(candidates)}. '
-                         'Specify --no-remap DIR and --spread-stress DIR explicitly.\n'
+                         'Keep exactly one run per strategy under each failure-mode directory.\n'
                          + '\n'.join(map(str, candidates)))
     return candidates[0]
 
@@ -63,14 +65,19 @@ def main():
     a = p.parse_args()
     root = a.root.expanduser()
     out = (a.output_dir or root/'all_plots').expanduser()
-    modes, methods = ('hrs', 'lrs'), ('no_remap', 'spread_stress')
-    names = {'no_remap': 'No remap', 'spread_stress': 'Spread stress'}
-    colors = {'no_remap': '#D55E00', 'spread_stress': '#0072B2'}
+    modes = tuple(m for m in ('hrs', 'lrs', 'mrs') if (root/m).is_dir())
+    methods = ('no_remap', 'spread_stress', 'spread_until_failure')
+    if not modes:
+        p.error(f'No hrs/lrs/mrs directories under {root}')
+    names = {'no_remap': 'No remap', 'spread_stress': 'Spread stress', 'spread_until_failure': 'Spread until failure'}
+    colors = {'no_remap': '#D55E00', 'spread_stress': '#0072B2', 'spread_until_failure': '#009E73'}
     runs = {}
     try:
         for mode in modes:
             for method in methods:
-                directory = discover(root/mode, method)
+                directory = discover(root/mode, method, optional=method == 'spread_until_failure')
+                if directory is None:
+                    continue
                 accuracy, cfg = load_run(directory)
                 if cfg.get('failure_mode', mode) != mode:
                     raise ValueError(f'{directory}: failure_mode does not match {mode}')
@@ -82,9 +89,11 @@ def main():
                 runs[mode, method] = (directory, accuracy, cfg, rows)
                 print(f'{mode.upper()} / {names[method]}: {directory} ({len(accuracy)} epochs)')
         pairs = {}
-        for mode in modes:
+        for mode, method in runs:
+            if method == 'no_remap':
+                continue
             left, n, nc, _ = runs[mode, 'no_remap']
-            right, s, sc, _ = runs[mode, 'spread_stress']
+            right, s, sc, _ = runs[mode, method]
             keys = ('dataset','seed','classes_per_cycle','class_policy','train_limit','assign_limit',
                     'test_limit','failure_after_updates','significant_update_threshold','n_filters',
                     'kernel_size','stride','crop_size','time_steps','max_rate_hz','w_min',
@@ -112,7 +121,7 @@ def main():
                             raise ValueError(f'{mode}: {file} differs at epoch {e}')
             if verified < len(epochs):
                 print(f'{mode}: class metadata unavailable for some epochs; pairing cannot be fully verified')
-            pairs[mode] = (np.array(epochs), np.array([100*(s[e]-n[e]) for e in epochs]))
+            pairs[mode, method] = (np.array(epochs), np.array([100*(s[e]-n[e]) for e in epochs]))
     except (OSError, ValueError, KeyError, TypeError) as exc:
         p.error(str(exc))
     out.mkdir(parents=True, exist_ok=True)
@@ -132,16 +141,19 @@ def main():
     for (mode, method), (_, values, _, _) in runs.items():
         epochs = sorted(values)
         ax.plot(epochs, [100*values[e] for e in epochs], color=colors[method],
-                linestyle='-' if mode == 'hrs' else '--', marker='o' if mode == 'hrs' else 's',
+                linestyle={'hrs': '-', 'lrs': '--', 'mrs': ':'}[mode],
+                marker={'hrs': 'o', 'lrs': 's', 'mrs': '^'}[mode],
                 ms=3, lw=1.3, label=f'{mode.upper()} — {names[method]}')
-    ax.set(title='Accuracy comparison — all four runs', ylabel='Accuracy (%)')
+    ax.set(title='Accuracy comparison — all runs', ylabel='Accuracy (%)')
     ax.legend(ncol=2)
     style(ax)
     save(fig, 'accuracy_all_runs')
 
-    fig, axes = plt.subplots(3, 2, figsize=(14, 11), constrained_layout=True)
+    fig, axes = plt.subplots(3, len(modes), figsize=(6*len(modes), 11), squeeze=False, constrained_layout=True)
     for col, mode in enumerate(modes):
         for method in methods:
+            if (mode, method) not in runs:
+                continue
             _, values, _, rows = runs[mode, method]
             for row, key, scale, label in ((0, 'accuracy', 100, 'Accuracy (%)'),
                                            (1, 'failed_fraction', 100, 'Failed synapses (%)'),
@@ -158,46 +170,54 @@ def main():
     fig.suptitle('Accuracy, failures and synaptic stress')
     save(fig, 'overview')
 
-    nblocks = max((len(x)+29)//30 for x,d in pairs.values())
-    fig, axes = plt.subplots(nblocks, 2, figsize=(19, 4*nblocks), squeeze=False, constrained_layout=True)
+    comparison_methods = [m for m in methods[1:] if any(method == m for mode, method in pairs)]
+    fig, axes = plt.subplots(len(comparison_methods), len(modes),
+                             figsize=(8*len(modes), 4.5*len(comparison_methods)),
+                             squeeze=False, constrained_layout=True)
     limit = max(1., max(float(np.abs(d).max()) for x,d in pairs.values())*1.35)
     csv_rows = []
-    for col, mode in enumerate(modes):
-        x, delta = pairs[mode]
-        tie = np.isclose(delta, 0, atol=1e-9, rtol=0)
-        wins = (delta > 0) & ~tie
-        losses = (delta < 0) & ~tie
-        print(f'{mode.upper()}: mean advantage {delta.mean():+.3f} pp; spread wins {wins.sum()}, no remap wins {losses.sum()}, ties {tie.sum()}')
-        for row in range(nblocks):
+    for row, method in enumerate(comparison_methods):
+        for col, mode in enumerate(modes):
             ax = axes[row,col]
-            ids = np.arange(row*30,min(row*30+30,len(x)))
-            if not len(ids):
+            if (mode, method) not in pairs:
                 ax.axis('off')
+                ax.text(.5, .5, f'{mode.upper()}: {names[method]} not available',
+                        ha='center', va='center', transform=ax.transAxes)
                 continue
-            ax.axhspan(0,limit,color=colors['spread_stress'],alpha=.05)
-            ax.axhspan(-limit,0,color=colors['no_remap'],alpha=.05)
-            ax.bar(x[ids],delta[ids],width=.72,color=[('#888888' if tie[i] else colors['spread_stress'] if wins[i] else colors['no_remap']) for i in ids])
+            x, delta = pairs[mode, method]
+            tie = np.isclose(delta, 0, atol=1e-9, rtol=0)
+            wins = (delta > 0) & ~tie
+            losses = (delta < 0) & ~tie
+            print(f'{mode.upper()} / {names[method]}: mean advantage {delta.mean():+.3f} pp; '
+                  f'method wins {wins.sum()}, no remap wins {losses.sum()}, ties {tie.sum()} '
+                  f'(paired cycles {x[0]}–{x[-1]})')
+            ax.bar(x, delta, width=.72,
+                   color=[('#888888' if tie[i] else colors[method] if wins[i] else colors['no_remap'])
+                          for i in range(len(x))])
             ax.axhline(0,color='#333333',lw=1)
-            for i in ids:
-                ax.annotate('0.00' if tie[i] else f'{delta[i]:+.2f}', (x[i],delta[i]),
+            for i, e in enumerate(x):
+                ax.annotate('0.00' if tie[i] else f'{delta[i]:+.2f}', (e,delta[i]),
                             xytext=(0,4 if delta[i]>=0 else -4),textcoords='offset points',
                             rotation=90,ha='center',va='bottom' if delta[i]>=0 else 'top',fontsize=7)
-            ax.set(ylim=(-limit,limit),xlim=(x[ids][0]-1,x[ids][-1]+1),
-                   title=f'{mode.upper()} — epochs {x[ids][0]}–{x[ids][-1]}',
-                   ylabel='Spread stress − no remap (percentage points)',xlabel='Epoch / lifecycle')
-            ax.set_xticks(x[ids])
+            ax.set(ylim=(-limit,limit), xlim=(x[0]-1,x[-1]+1),
+                   title=f'{mode.upper()} — {names[method]} vs no remap',
+                   ylabel='Accuracy difference (percentage points)', xlabel='Epoch / lifecycle')
+            ax.set_xticks(x)
+            if mode == 'lrs' and method == 'spread_until_failure':
+                ax.set_xlim(0, a.through_epoch + 1)
+                ax.set_xticks(range(0, a.through_epoch + 1))
             ax.tick_params(axis='x',labelsize=7)
             ax.grid(axis='y',alpha=.2)
-        no = runs[mode,'no_remap'][1]
-        sp = runs[mode,'spread_stress'][1]
-        for i,e in enumerate(x):
-            csv_rows.append([mode,int(e),100*no[e],100*sp[e],delta[i],
-                             'tie' if tie[i] else 'spread_stress' if wins[i] else 'no_remap'])
-    fig.suptitle('Per-epoch accuracy advantage\nBlue / above zero: spread stress better     Orange / below zero: no remap better',fontsize=14)
+            no, other = runs[mode,'no_remap'][1], runs[mode,method][1]
+            for i,e in enumerate(x):
+                csv_rows.append([mode,method,int(e),100*no[e],100*other[e],delta[i],
+                                 'tie' if tie[i] else method if wins[i] else 'no_remap'])
+    fig.suptitle('Per-epoch accuracy advantage over no remap\nAbove zero: compared method better; below zero: no remap better',fontsize=14)
     save(fig,'accuracy_difference')
     with (out/'accuracy_difference.csv').open('w',newline='',encoding='utf-8') as f:
         w=csv.writer(f)
-        w.writerow(['failure_mode','epoch','no_remap_accuracy_percent','spread_stress_accuracy_percent','spread_minus_no_remap_pp','winner'])
+        w.writerow(['failure_mode','comparison_method','epoch','no_remap_accuracy_percent',
+                    'method_accuracy_percent','method_minus_no_remap_pp','winner'])
         w.writerows(csv_rows)
     combined=[]
     for (mode,method),(directory,values,cfg,rows) in runs.items():

@@ -21,7 +21,7 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader, Subset
 
-from .model import LocalDiehlAndCookConductanceSJ
+from .model import LocalDiehlAndCookConductanceSJ, DiehlAndCookConductanceSJ
 from . import core
 from .remap_policy import effective_remap_method
 from .history import resume_history
@@ -50,6 +50,10 @@ def parse_args(argv=None):
                    help="Save training, weights and stress diagnostics without assignment or evaluation")
     p.add_argument("--assign-limit", type=int, default=5000)
     p.add_argument("--test-limit", type=int, default=5000)
+    p.add_argument("--architecture", choices=("local", "diehl_cook"), default="local",
+                   help="Local receptive fields or fully connected Diehl and Cook")
+    p.add_argument("--n-hidden", type=int, default=400,
+                   help="Hidden neurons for diehl_cook (default: 400)")
     p.add_argument("--crop-size", type=int, default=20)
     p.add_argument("--kernel-size", type=int, default=12)
     p.add_argument("--stride", type=int, default=4)
@@ -94,6 +98,10 @@ def parse_args(argv=None):
             saved = json.loads((resume_root / "config.json").read_text())
         except (OSError, ValueError) as error:
             p.error(f"Cannot read resume configuration: {error}")
+        # Older checkpoints are unambiguously local; protect against changing
+        # architecture when resuming a pre-architecture configuration.
+        saved.setdefault("architecture", "local")
+        saved.setdefault("n_hidden", 400)
         if saved.get("full_snn_reset_between_cycles") is not True:
             p.error("This is not an independent-training life-cycle campaign. "
                     "Continuous-learning runs cannot be resumed as the same experiment")
@@ -114,7 +122,7 @@ def parse_args(argv=None):
         args.resume = str(resume_root)
     else:
         args = preliminary
-    for name in ("epochs", "crop_size", "kernel_size", "stride", "n_filters", "time_steps",
+    for name in ("epochs", "crop_size", "kernel_size", "stride", "n_filters", "n_hidden", "time_steps",
                  "failure_after_updates", "max_plotted_neurons", "threads"):
         if getattr(args, name) <= 0:
             p.error(f"--{name.replace('_', '-')} must be positive")
@@ -129,7 +137,7 @@ def parse_args(argv=None):
         if not math.isfinite(getattr(args, name)) or getattr(args, name) < 0:
             p.error(f"--{name.replace('_', '-')} must be finite and nonnegative")
     maximum = 34 if args.dataset == "nmnist" else 28
-    if args.crop_size > maximum or args.kernel_size > args.crop_size:
+    if args.crop_size > maximum or (args.architecture == "local" and args.kernel_size > args.crop_size):
         p.error(f"Require kernel-size <= crop-size <= {maximum}")
     if args.event_start_ms < 0:
         p.error("--event-start-ms must be nonnegative")
@@ -140,7 +148,10 @@ def parse_args(argv=None):
     if args.stop_on_failure and args.failure_mode == "none":
         p.error("--stop-on-failure requires --failure-mode lrs, hrs or mrs")
     if args.output_dir is None:
-        args.output_dir = Path("results/hw_failure") / args.failure_mode / args.remap_method
+        base = Path("results/hw_failure")
+        if args.architecture == "diehl_cook":
+            base /= "diehl_cook"
+        args.output_dir = base / args.failure_mode / args.remap_method
     if args.resume is None and args.output_dir.exists() and any(args.output_dir.iterdir()):
         p.error(f"Output directory must be empty: {args.output_dir}")
     return args
@@ -235,6 +246,40 @@ def local_routing(network, dataset, indices, mode, seed):
             "physical_field_pixels": fields}
 
 
+def fully_connected_routing(network, dataset, indices, mode, seed):
+    """Permute individual physical slots independently within each post neuron.
+
+    Every row retains each input exactly once. Counters, failures and weights
+    stay on physical devices; routes alone change at fresh-training boundaries.
+    Activity is an input-only proxy for future wear, as in local_routing.
+    """
+    if mode not in ("no_remap", "random", "spread_stress"):
+        raise ValueError(f"Unknown routing mode: {mode}")
+    routes = network.connected_input_indices.cpu().numpy().copy()
+    wear = network.significant_update_counts.cpu().numpy().copy()
+    activity = np.zeros(network.n_input, dtype=np.float64)
+    rng = np.random.default_rng(seed)
+    if mode == "spread_stress":
+        if len(indices) == 0:
+            raise ValueError("Activity estimation requires training samples")
+        from tqdm import tqdm
+        for index in tqdm(indices, desc="Estimating routing activity"):
+            sample = dataset[int(index)][0].numpy()
+            if sample.ndim == 3 and sample.shape[0] != 1:
+                sample = sample.sum(axis=0)
+            activity += sample.reshape(-1)
+        activity /= len(indices)
+        most_active = np.argsort(-activity, kind="stable")
+        for neuron in range(network.n_neurons):
+            least_worn = np.argsort(wear[neuron], kind="stable")
+            routes[neuron, least_worn] = most_active
+    elif mode == "random":
+        for neuron in range(network.n_neurons):
+            routes[neuron] = rng.permutation(network.n_input)
+    return {"input_routes": routes, "estimated_input_activity": activity,
+            "reference_synapse_wear": wear}
+
+
 def save_histogram(directory, incremental, cumulative, physical):
     fig, axes = plt.subplots(1, 2, figsize=(12, 4.5), constrained_layout=True)
     for ax, values, title in zip(axes, (incremental[physical], cumulative[physical]),
@@ -266,9 +311,12 @@ def fresh_lifecycle_network(args, device, previous=None):
     Reset programming is excluded from the learning-update wear metric.
     """
     core.seed_everything(args.seed)
-    network = LocalDiehlAndCookConductanceSJ(
-        input_shape=(args.crop_size, args.crop_size), kernel_size=args.kernel_size,
-        stride=args.stride, n_filters=args.n_filters, local_inh=args.local_inhibition,
+    fully_connected = getattr(args, "architecture", "local") == "diehl_cook"
+    model = DiehlAndCookConductanceSJ if fully_connected else LocalDiehlAndCookConductanceSJ
+    topology = ({"n_hidden": getattr(args, "n_hidden", 400)} if fully_connected else
+                {"kernel_size": args.kernel_size, "stride": args.stride, "n_filters": args.n_filters})
+    network = model(
+        input_shape=(args.crop_size, args.crop_size), **topology, local_inh=args.local_inhibition,
         exc=args.exc, nu=(args.nu_pre, args.nu_post), w_min=args.w_min,
         theta_plus=args.theta_plus, tau=args.tau, tau_theta=args.tau_theta,
         tau_trace=args.tau_trace, exc_threshold=args.exc_threshold, inh_threshold=args.inh_threshold,
@@ -309,7 +357,10 @@ def main(argv=None):
         raise ValueError(f"Campaign already reaches cycle {start_epoch - 1}. "
                          f"Use --epochs greater than {start_epoch - 1} to extend it")
     config = {**vars(args), "data_dir": str(args.data_dir), "output_dir": str(root),
-              "model": "LocalDiehlAndCookConductanceSJ", "w_max": 1.0,
+              "model": ("DiehlAndCookConductanceSJ" if args.architecture == "diehl_cook"
+                        else "LocalDiehlAndCookConductanceSJ"), "w_max": 1.0,
+              "routing_granularity": "per_neuron_synapse" if args.architecture == "diehl_cook" else "local_field",
+              "weight_sum_normalization": False,
               "sampling": "full splits shuffled once with natural class frequencies; smaller subsets exactly balanced without replacement",
               "train_assignment_overlap": "allowed", "adaptation_persists_across_epochs": False,
               "experiment": "independent_training_life_cycles",
@@ -398,7 +449,8 @@ def main(argv=None):
             "failed_at_start": failed_at_start,
             "remapping_stopped": args.remap_method == "spread_until_failure" and failed_at_start > 0,
         })
-        routing = local_routing(network, train, train_ids, effective_method, args.seed + epoch)
+        route_fn = fully_connected_routing if args.architecture == "diehl_cook" else local_routing
+        routing = route_fn(network, train, train_ids, effective_method, args.seed + epoch)
         network.set_input_routes(routing["input_routes"])
         for name, array in routing.items():
             np.save(stage / f"{name}.npy", array)

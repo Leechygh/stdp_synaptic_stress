@@ -1,7 +1,7 @@
 # Synaptic stress and hardware failure
 
 A compact runner for independent train → assign → test cycles with the existing
-local, soft-bounded Diehl–Cook SNN. Supports MNIST, N-MNIST and KMNIST.
+local or fully connected, soft-bounded Diehl–Cook SNN. Supports MNIST, N-MNIST and KMNIST.
 All executable code lives in `synaptic_stress/`; `tests/` contains regression tests.
 EMNIST support and its dedicated transfer/plot scripts have been removed.
 
@@ -20,6 +20,79 @@ Commands below are single lines, usable in PowerShell or Linux. CPU with two
 threads is the default. Training, assignment, testing and routing estimation have
 tqdm progress bars. Large experiments run on your machine; the included tests do
 not establish real-dataset accuracy or endurance.
+
+## Fully connected Diehl and Cook baseline
+
+Select `--architecture diehl_cook --n-hidden 400`. The existing local model
+remains the default (`--architecture local`). With the default 20×20 crop, the
+new architecture has **400 inputs → 400 excitatory hidden neurons**, hence
+**160,000 plastic physical synapses**, plus the existing paired inhibitory neurons.
+`--n-hidden` defaults to 400; `--kernel-size`, `--stride`, and `--n-filters` do
+not determine the fully connected topology. Input cropping/encoding is unchanged.
+
+This is a connectivity baseline using this repository's dynamics, not an exact
+reproduction of the original Diehl–Cook paper. All hidden neurons now share one
+WTA/inhibition group (at most one excitatory winner per simulation timestep),
+instead of separate spatial groups. Neuron equations, paired inhibition strengths,
+adaptive thresholds, asymmetric past-trace STDP, initialization distribution,
+soft conductance bounds, failure counting and soft 2-gram readout are shared with
+the local model. **No neuron-level weight-sum normalization is added.**
+Learning-rate defaults are unchanged; pass the same parameters as your local run.
+
+### Individual-synapse routing
+
+The existing `--remap-method` names automatically select the fully connected versions:
+
+| Method | Fully connected behavior |
+| --- | --- |
+| `no_remap` | Identity input-to-device routing. |
+| `random` | Independent random permutation of input sources for each hidden neuron. |
+| `spread_stress` | For each hidden neuron, assign highest-activity inputs to its least-worn physical synapses. |
+| `spread_until_failure` | Spread while fault-free; return to identity routing in cycles after the first cycle containing a failure, matching the existing policy. |
+
+Each row remains a permutation of **all** inputs: every neuron receives every
+input exactly once. Swaps are independent across neurons, rather than shared
+across a receptive-field group. Postsynaptic destinations are fixed. Device wear,
+absolute-change counters, stuck flags and stuck conductances never move with input
+sources. Failed devices remain connected and are not repaired or bypassed.
+
+Routing changes only at cycle boundaries, after the existing full learning reset.
+Cycle 1 uses identity routing for all strategies. Healthy weights are freshly
+initialized each cycle; learned weights are not transported to preserve a trained
+function. The spreading heuristic uses mean training-input activity and each
+physical synapse's cumulative significant-update count, with stable tie ordering.
+Input activity is a proxy for future STDP wear, not a guarantee of equal wear.
+Remapping/reset programming costs remain excluded from the wear metric.
+
+Fully connected cycles save `input_routes.npy` and `reference_synapse_wear.npy`
+with shape `[n_hidden, crop_size**2]`, plus `estimated_input_activity.npy`.
+Weight/wear heatmaps show **physical slots**, not the remapped logical input image.
+Architecture and hidden size are saved in configs and inherited on resume.
+Old configs without an architecture field remain local. The existing checkpoint
+filename `local_diehl_cook_conductance.pth` is retained for tool compatibility;
+its config identifies the actual model. Branch and snapshot tools remain usable.
+
+### Matched 30-cycle MNIST example
+
+This runs no-remapping and per-synapse spreading for all three failure modes,
+using the same asymmetric learning rates and time constants as the local stress
+campaign. Use identical seeds and dataset settings for matched sampled subsets.
+
+```sh
+python3 -m synaptic_stress suite --output-dir stress_5class/diehl_cook --modes lrs hrs mrs --methods no_remap spread_stress --seeds 0 -- --architecture diehl_cook --n-hidden 400 --dataset mnist --classes-per-cycle 5 --epochs 30 --train-limit 10000 --assign-limit 5000 --test-limit 5000 --crop-size 20 --time-steps 250 --max-rate-hz 60 --nu-pre 0.012 --nu-post 0.003 --theta-plus 0.035 --tau 20 --tau-theta 1000000 --theta-scale 0.5 --significant-update-threshold 0.005 --failure-after-updates 500
+```
+
+To launch one run, use `run` with these same parameters and select
+`--failure-mode hrs --remap-method spread_stress --output-dir YOUR_NEW_DIRECTORY`.
+To extend an existing fully connected run:
+
+```sh
+python3 -m synaptic_stress run --resume stress_5class/diehl_cook/seed_0/hrs/spread_stress --epochs 60
+```
+
+The fan-in, total synapse count and competition group differ from the local
+architecture, so accuracy, activity and failure fractions must be measured anew.
+No real-dataset accuracy or lifetime improvement is claimed by this addition.
 
 ## 2. Data and input semantics
 
@@ -374,3 +447,44 @@ establish whether previous cycles had already failed and remapped again.
 For N-MNIST only, also retain the original `dataset_manifest.json` inside or beside
 the cycle folder to verify event-file ordering. If the dataset location differs
 on the SSH machine, pass `--data-dir YOUR_DATASET_PATH` to `run --resume`.
+
+## Evaluate soft neuron voting without retraining
+
+Use the saved assignment counts to compare soft **1-gram** (neuron spike-count
+voting) with the existing soft 2-gram classifier on identical test spike sequences:
+
+```powershell
+python -m synaptic_stress evaluate-readouts `
+  --checkpoint results/diehl_cook_baseline_10k/01_mnist `
+  --data-dir datasets
+```
+
+The checkpoint argument accepts a completed cycle directory or its `.pth` file.
+The directory must also contain the original `test_indices.npy`. Use only trusted
+checkpoints: PyTorch loads the Python/NumPy objects saved by this repo.
+The optional `--data-dir` relocates the original dataset. Omit it to retain the
+saved location. Local and fully connected architectures are supported.
+
+For neuron i and class c, `p(c|i) = assignment_spikes[i,c] / sum_c assignment_spikes[i,c]`.
+Every test spike from neuron i adds `p(c|i)` to class c's score; repeated spikes
+count repeatedly. Neurons with no assignment spikes cast no votes. There is no
+hard neuron-label assignment and no class population normalization.
+
+No training or reassignment is performed. This command reuses saved neuron/pair
+counts, physical routes, test indices, evaluation theta scale, and test RNG seed.
+Theta is frozen; both classifiers receive the very same spike sequence and retries.
+Reproduction of the original Poisson sequences assumes the same software/device
+and original dataset. Changing theta would require rebuilding assignment tables,
+so this command deliberately provides no theta-scale override.
+
+Results go in `CYCLE/readout_comparison/`:
+
+- `metrics.json`: both accuracies and per-class silence/no-vote diagnostics.
+- `soft_1gram_confusion.png` and `soft_2gram_confusion.png`, plus `.npy` matrices.
+- `predictions.csv`: paired predictions, spike counts, retries and no-decision flags.
+
+Legacy accuracy uses the existing zero-vote argmax behavior (first selected class,
+usually 0). Separate metrics count all no-decision samples as wrong and report
+accuracy on samples with votes. This prevents silence from being hidden by an
+arbitrary class-0 prediction. Existing training results are untouched; use a new
+`--output-dir` if the default comparison directory already contains results.
