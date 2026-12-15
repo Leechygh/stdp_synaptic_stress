@@ -2,7 +2,7 @@
 import json
 
 
-def resume_history(root):
+def resume_history(root, *, allow_empty=False):
     """Read completed legacy/new cycles without unpickling model checkpoints.
 
     A checkpoint plus metrics and all wear arrays marks a completed cycle. A
@@ -53,7 +53,7 @@ def resume_history(root):
         last_stage = stage
     if set(saved_rows) - {row["epoch"] for row in summary}:
         raise ValueError("Summary refers to missing cycle directories")
-    if not summary:
+    if not summary and (not allow_empty or first_cycle != 1):
         raise ValueError("No completed cycle available to resume")
     return summary, last_stage, incomplete
 

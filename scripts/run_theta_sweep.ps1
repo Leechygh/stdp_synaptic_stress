@@ -1,8 +1,8 @@
-<##
+<#
 .SYNOPSIS
 Run inference-only adaptive threshold sweeps on an existing synaptic_stress checkpoint.
 .EXAMPLE
-.\scripts\run_theta_sweep.ps1 -Checkpoint "results\diehl_cook_10k_theta_plus_010\01_mnist" -DataDir "datasets"
+.\scripts\run_theta_sweep.ps1 -Checkpoint "results\fc-900\seed_0\lrs\no_remap\01_mnist" -DataDir "datasets"
 .NOTES
 Run from the repository root. Does not retrain or overwrite the checkpoint.
 Output directories must not already contain results.

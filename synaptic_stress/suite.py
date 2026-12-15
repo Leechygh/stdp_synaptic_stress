@@ -1,6 +1,5 @@
 """Run a matched Cartesian product sequentially to avoid CPU oversubscription."""
 import argparse
-import json
 from pathlib import Path
 import subprocess
 import sys
@@ -11,7 +10,7 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--output-dir', type=Path, required=True)
     p.add_argument('--modes', nargs='+', choices=['none', 'lrs', 'hrs', 'mrs'], default=['none', 'lrs', 'hrs'])
-    p.add_argument('--methods', nargs='+', choices=['no_remap', 'random', 'spread_stress'], default=['no_remap', 'random', 'spread_stress'])
+    p.add_argument('--methods', nargs='+', choices=['no_remap', 'random', 'spread_stress', 'spread_until_failure'], default=['no_remap', 'random', 'spread_stress'])
     p.add_argument('--seeds', type=int, nargs='+', default=[0])
     p.add_argument('--resume', action='store_true')
     p.add_argument('--dry-run', action='store_true')
@@ -36,8 +35,8 @@ def main(argv=None):
     validated = [(root, args, parse_args(args)) for root, args in jobs]
     for root, args, cfg in validated:
         if cfg.resume:
-            rows, _, _ = resume_history(root)
-            if len(rows) >= cfg.epochs or (cfg.stop_on_failure and rows[-1]['cumulative_failed_synapses']):
+            rows, _, _ = resume_history(root, allow_empty=True)
+            if len(rows) >= cfg.epochs or (cfg.stop_on_failure and rows and rows[-1]['cumulative_failed_synapses']):
                 continue
         command = [sys.executable, '-m', 'synaptic_stress', 'run', *args]
         print(shlex.join(command), flush=True)

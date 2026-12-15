@@ -71,3 +71,7 @@ Thumbs.db
 # Legacy experiment outputs
 estimation_results/
 remapping_results/
+
+# Local repository archives
+stdp_synaptic_stress*.zip
+ssalrs-seed-*.zip

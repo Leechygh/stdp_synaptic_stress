@@ -4,11 +4,24 @@ import sys
 
 
 def main():
-    commands = {'evaluate-readouts': 'evaluate_readouts', 'run': 'campaign', 'suite': 'suite', 'report': 'report',
-                'branch': 'branch', 'branch-stop-remap': 'branch_stop_remap', 'snapshots': 'snapshots'}
-    if len(sys.argv) < 2 or sys.argv[1] in ('-h', '--help'):
-        print('Usage: python -m synaptic_stress {run,suite,report,branch,branch-stop-remap,snapshots,evaluate-readouts} [options]')
-        print('run: one campaign; suite: matched failure/remapping campaigns; report: comparison plots')
+    commands = {
+        "run": "campaign",
+        "study": "studies",
+        "suite": "suite",
+        "paper": "paper",
+        "seed-report": "seed_report",
+        "seed-export": "seed_export",
+        "report": "report",
+        "summarize": "summarize",
+        "pixel-correlation": "pixel_correlation",
+        "pixel-plots": "pixel_plots",
+        "branch": "branch",
+        "branch-stop-remap": "branch_stop_remap",
+        "snapshots": "snapshots",
+        "evaluate-readouts": "evaluate_readouts",
+    }
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+        print(f"Usage: python -m synaptic_stress {{{','.join(commands)}}} [options]")
         return
     command = sys.argv.pop(1)
     if command not in commands:

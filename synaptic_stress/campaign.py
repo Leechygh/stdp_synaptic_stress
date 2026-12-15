@@ -298,7 +298,7 @@ def save_summary(directory, rows):
     axes[0].plot(x, [r["accuracy"] * 100 for r in rows], "o-")
     axes[0].set(ylabel="Soft 2-gram accuracy (%)", ylim=(0, 100))
     axes[1].plot(x, [r["failed_fraction"] * 100 for r in rows], "o-", color="firebrick")
-    axes[1].set(ylabel="Failed physical synapses (%)", xlabel="Training life cycle", ylim=(0, 100))
+    axes[1].set(ylabel="Failed physical synapses (%)", xlabel="Training cycle", ylim=(0, 100))
     fig.savefig(directory / "accuracy_and_failures.png", dpi=180)
     plt.close(fig)
 
@@ -347,7 +347,7 @@ def main(argv=None):
     device = core.choose_device(args.device)
     root = args.output_dir
     root.mkdir(parents=True, exist_ok=True)
-    summary, last_stage, incomplete = resume_history(root) if args.resume else ([], None, [])
+    summary, last_stage, incomplete = resume_history(root, allow_empty=True) if args.resume else ([], None, [])
     start_epoch = int(summary[-1]["epoch"]) + 1 if summary else 1
     if args.stop_on_failure and summary and summary[-1]["cumulative_failed_synapses"] > 0:
         print(f"Cycle {start_epoch - 1} already has failures. Nothing to run with --stop-on-failure. "
@@ -390,14 +390,14 @@ def main(argv=None):
     total_epochs = args.epochs
     if last_stage is not None:
         restore_physical_history(network, last_stage)
-        # Preserve interrupted output instead of overwriting it. Only the final
-        # uncommitted cycle can be retrained; all completed cycles remain intact.
-        for stage in incomplete:
-            archive = root / "interrupted_cycles"
-            archive.mkdir(exist_ok=True)
-            stage.rename(archive / f"{stage.name}_{time.time_ns()}")
         print(f"Resuming after cycle {start_epoch - 1}; training cycles {start_epoch}..{total_epochs}. "
               "Only physical wear and failures are restored; the SNN is reinitialized.")
+    # Preserve interrupted output instead of overwriting it. Only the final
+    # uncommitted cycle can be retrained; all completed cycles remain intact.
+    for stage in incomplete:
+        archive = root / "interrupted_cycles"
+        archive.mkdir(exist_ok=True)
+        stage.rename(archive / f"{stage.name}_{time.time_ns()}")
     if args.dataset == "nmnist" and not args.resume:
         atomic_json(manifest_path, manifest)
     atomic_json(root / "config.json", config)

@@ -10,21 +10,20 @@ from __future__ import annotations
 
 import argparse
 import csv
-import json
 import random
 from collections import defaultdict
 from contextlib import contextmanager
 from pathlib import Path
-from typing import DefaultDict, Dict, Iterator, List, Sequence, Tuple
+from typing import DefaultDict, Iterator, List, Sequence, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
 from matplotlib.colors import Normalize
 from torch import Tensor
-from torch.utils.data import DataLoader, Subset
 from tqdm import tqdm
 
+from .data import make_datasets as make_datasets
 from .model import LocalDiehlAndCookConductanceSJ, poisson_encode
 
 def seed_everything(seed: int) -> None:
@@ -41,9 +40,6 @@ def choose_device(requested: str) -> torch.device:
     if requested == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA requested but unavailable")
     return torch.device(requested)
-
-
-from .data import make_datasets
 
 
 @contextmanager
